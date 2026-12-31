@@ -99,8 +99,10 @@ def _find_timestamped_run_dir(output_dir: Path, exp_name: str) -> Path:
     candidates = [p for p in output_dir.iterdir() if p.is_dir()]
     assert len(candidates) == 1, f"Expected 1 run directory under {output_dir}, got {candidates}."
     run_dir = candidates[0]
-    assert re.fullmatch(rf"{re.escape(exp_name)}_\d{{8}}_\d{{6}}", run_dir.name), (
-        f"Run dir name {run_dir.name!r} does not match '<exp>_<YYYYMMDD_HHMMSS>'."
+    pattern = rf"(?:[a-z0-9]+_{re.escape(exp_name)}_seed\d+|{re.escape(exp_name)})_\d{{8}}_\d{{6}}"
+    assert re.fullmatch(pattern, run_dir.name), (
+        f"Run dir name {run_dir.name!r} does not match "
+        "'<model_short>_<exp>_seed<N>_<YYYYMMDD_HHMMSS>' or '<exp>_<YYYYMMDD_HHMMSS>'."
     )
     return run_dir
 
@@ -352,7 +354,7 @@ def test_logger_backward_compatibility_and_extended_fields(tmp_path: Path) -> No
 
 
 def test_colab_notebook_json_and_six_cells() -> None:
-    """Colab notebook must be valid nbformat 4.5 JSON with exactly 6 portable cells."""
+    """Colab notebook must be valid nbformat 4.5 JSON with exactly 9 portable cells."""
     raw = COLAB_NOTEBOOK_PATH.read_text(encoding="utf-8")
     nb = json.loads(raw)
 
@@ -360,7 +362,7 @@ def test_colab_notebook_json_and_six_cells() -> None:
     assert nb["nbformat_minor"] == 5
     cells = nb["cells"]
     assert isinstance(cells, list)
-    assert len(cells) == 6
+    assert len(cells) == 9
 
     joined_sources = ["".join(cell["source"]) for cell in cells]
     all_text = "\n".join(joined_sources)
@@ -392,6 +394,29 @@ def test_colab_notebook_json_and_six_cells() -> None:
     assert "posthoc" in joined_sources[5]
     assert "figures" in joined_sources[5]
     assert "DRIVE_ROOT" in joined_sources[5]
+    # Cell 7: quick pilot rank audit & sample rescoring.
+    assert "scripts/audit_pilot_ranks.py" in joined_sources[6]
+    assert "scripts/rescore_samples.py" in joined_sources[6]
+    assert "audit" in joined_sources[6]
+    assert "DRIVE_ROOT" in joined_sources[6]
+    # Cell 8: full multi-seed experiment runner (Qwen & Gemma configs).
+    assert "configs/full_qwen15b.yaml" in joined_sources[7]
+    assert "configs/full_gemma2b.yaml" in joined_sources[7]
+    assert "scripts/run_pilot.py" in joined_sources[7]
+    assert "runs_full" in joined_sources[7]
+    for exp_name in (
+        "static_r4",
+        "static_r8",
+        "static_r16",
+        "adalora_12_to_8",
+        "dynamic_r4_to_r8",
+    ):
+        assert exp_name in joined_sources[7]
+    # Cell 9: multi-seed statistical aggregation & optional plots.
+    assert "scripts/aggregate_stats.py" in joined_sources[8]
+    assert "scripts/plot_results.py" in joined_sources[8]
+    assert "stats_full" in joined_sources[8]
+    assert "summary_stats.md" in joined_sources[8]
 
 
 def _load_script_module(module_name: str, script_path: Path) -> ModuleType:

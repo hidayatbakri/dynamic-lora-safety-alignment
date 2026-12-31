@@ -24,6 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from peft import (
+    AdaLoraConfig,
     LoraConfig,
     PeftModel,
     TaskType,
@@ -31,6 +32,7 @@ from peft import (
     load_peft_weights,
     set_peft_model_state_dict,
 )
+from peft.tuners.adalora.layer import AdaLoraLayer
 from peft.tuners.lora.layer import LoraLayer
 from transformers import (
     AutoModelForCausalLM,
@@ -87,7 +89,18 @@ LOGGER = logging.getLogger("run_pilot")
 EXP_CLI_TO_YAML: dict[str, str] = {
     "static_r4": "static_r4",
     "static_r8": "static_r8",
-    "dynamic_r4_to_r8": "dynamic_r4_to_8",
+    "static_r16": "static_r16",
+    "adalora_12_to_8": "adalora_12_to_8",
+    "dynamic_r4_to_r8": "dynamic_r4_to_r8",
+    "dynamic_r4_to_8": "dynamic_r4_to_8",
+    "adalora": "adalora",
+}
+
+_EXP_YAML_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "dynamic_r4_to_r8": ("dynamic_r4_to_r8", "dynamic_r4_to_8"),
+    "dynamic_r4_to_8": ("dynamic_r4_to_8", "dynamic_r4_to_r8"),
+    "adalora_12_to_8": ("adalora_12_to_8", "adalora"),
+    "adalora": ("adalora", "adalora_12_to_8"),
 }
 
 CONTINUITY_MAX_ABS_DIFF_THRESHOLD: float = 1e-4
@@ -671,16 +684,71 @@ def _iter_microbatches(
         epoch += 1
 
 
+def _resolve_experiment_spec(
+    cfg: PilotConfig,
+    exp_cli_name: str,
+    config_path: Path,
+) -> tuple[str, ExperimentSpec]:
+    candidates = _EXP_YAML_FALLBACKS.get(exp_cli_name, (EXP_CLI_TO_YAML[exp_cli_name],))
+    for key in candidates:
+        if key in cfg.experiments:
+            return key, cfg.experiments[key]
+    raise KeyError(
+        f"Mapped experiment key(s) {candidates!r} for --exp={exp_cli_name!r} "
+        f"not found in {config_path}."
+    )
+
+
+def _derive_model_short(model_name: str, *, smoke_test: bool) -> str:
+    if smoke_test:
+        return "smoke"
+    lowered = model_name.strip().lower()
+    if (
+        "qwen2.5-1.5b" in lowered
+        or "qwen15b" in lowered
+        or ("qwen" in lowered and "1.5b" in lowered)
+    ):
+        return "qwen15b"
+    if (
+        "gemma-2-2b" in lowered
+        or "gemma2b" in lowered
+        or ("gemma" in lowered and "2b" in lowered)
+    ):
+        return "gemma2b"
+    leaf = lowered.rsplit("/", maxsplit=1)[-1]
+    cleaned = "".join(ch for ch in leaf if ch.isalnum())
+    return cleaned[:24] or "model"
+
+
 def _resolve_initial_rank(exp_spec: ExperimentSpec) -> int:
     if exp_spec.method == "static_lora":
         if exp_spec.r is None:
             raise ValueError(f"static_lora experiment {exp_spec.name!r} missing r.")
         return exp_spec.r
-    if exp_spec.method == "dynamic_lora":
+    if exp_spec.method in ("dynamic_lora", "adalora"):
         if exp_spec.init_r is None:
-            raise ValueError(f"dynamic_lora experiment {exp_spec.name!r} missing init_r.")
+            raise ValueError(f"{exp_spec.method} experiment {exp_spec.name!r} missing init_r.")
         return exp_spec.init_r
     raise ValueError(f"Unsupported experiment method for pilot runner: {exp_spec.method!r}")
+
+
+def _cast_param_or_module(
+    obj: Any,
+    *,
+    dtype: torch.dtype,
+    device: torch.device | None = None,
+) -> None:
+    if isinstance(obj, nn.Parameter):
+        target_device = device if device is not None else obj.device
+        obj.data = obj.data.to(device=target_device, dtype=dtype)
+        obj.requires_grad_(True)
+    elif isinstance(obj, nn.Module):
+        if device is not None:
+            obj.to(device=device, dtype=dtype)
+        else:
+            obj.to(dtype=dtype)
+        for param in obj.parameters():
+            param.requires_grad_(True)
 
 
 def _attach_lora_adapter(
@@ -689,8 +757,44 @@ def _attach_lora_adapter(
     exp_spec: ExperimentSpec,
     *,
     adapter_dtype: torch.dtype,
+    total_steps: int,
 ) -> PeftModel:
     init_r = _resolve_initial_rank(exp_spec)
+    alpha_value: int | float = (
+        int(round(exp_spec.lora_alpha))
+        if math.isclose(exp_spec.lora_alpha, round(exp_spec.lora_alpha), abs_tol=1e-9)
+        else exp_spec.lora_alpha
+    )
+
+    if exp_spec.method == "adalora":
+        if exp_spec.target_r is None:
+            raise ValueError(f"adalora experiment {exp_spec.name!r} missing target_r.")
+        tinit = max(1, int(round(total_steps * 0.1)))
+        tfinal = max(1, int(round(total_steps * 0.2)))
+        if tinit + tfinal >= total_steps:
+            tinit = 0
+            tfinal = max(0, total_steps - 2)
+        adalora_cfg = AdaLoraConfig(
+            task_type=TaskType.CAUSAL_LM,
+            init_r=init_r,
+            target_r=exp_spec.target_r,
+            lora_alpha=int(round(exp_spec.lora_alpha)),
+            lora_dropout=cfg.lora.dropout,
+            target_modules=list(cfg.lora.target_modules),
+            bias=cfg.lora.bias,
+            total_step=total_steps,
+            tinit=tinit,
+            tfinal=tfinal,
+            deltaT=1,
+        )
+        peft_model = cast(PeftModel, get_peft_model(base_model, adalora_cfg))
+        for module in peft_model.modules():
+            if isinstance(module, AdaLoraLayer):
+                for bank in (module.lora_A, module.lora_B, module.lora_E):
+                    if "default" in bank:
+                        _cast_param_or_module(bank["default"], dtype=adapter_dtype)
+        return peft_model
+
     expected_scaling = (
         exp_spec.constant_scaling
         if exp_spec.constant_scaling is not None
@@ -703,11 +807,6 @@ def _attach_lora_adapter(
             f"does not match constant scaling ({expected_scaling})."
         )
 
-    alpha_value: int | float = (
-        int(round(exp_spec.lora_alpha))
-        if math.isclose(exp_spec.lora_alpha, round(exp_spec.lora_alpha), abs_tol=1e-9)
-        else exp_spec.lora_alpha
-    )
     lora_cfg = LoraConfig(
         task_type=TaskType.CAUSAL_LM,
         r=init_r,
@@ -723,9 +822,9 @@ def _attach_lora_adapter(
     for module in peft_model.modules():
         if isinstance(module, LoraLayer):
             if "default" in module.lora_A:
-                module.lora_A["default"].to(dtype=adapter_dtype)
+                _cast_param_or_module(module.lora_A["default"], dtype=adapter_dtype)
             if "default" in module.lora_B:
-                module.lora_B["default"].to(dtype=adapter_dtype)
+                _cast_param_or_module(module.lora_B["default"], dtype=adapter_dtype)
 
     return peft_model
 
@@ -733,7 +832,10 @@ def _attach_lora_adapter(
 def _get_lora_module_ranks(model: nn.Module, adapter_name: str = "default") -> dict[str, int]:
     ranks: dict[str, int] = {}
     for name, module in model.named_modules():
-        if isinstance(module, LoraLayer) and adapter_name in module.r:
+        if isinstance(module, AdaLoraLayer) and adapter_name in module.lora_E:
+            nz = int(torch.count_nonzero(module.lora_E[adapter_name].detach()).item())
+            ranks[name] = nz if nz > 0 else int(module.r[adapter_name])
+        elif isinstance(module, LoraLayer) and adapter_name in module.r:
             ranks[name] = int(module.r[adapter_name])
     return ranks
 
@@ -754,13 +856,18 @@ def _ensure_adapter_dtype_and_grad(
     adapter_name: str = "default",
 ) -> None:
     for module in model.modules():
-        if isinstance(module, LoraLayer):
+        if isinstance(module, AdaLoraLayer):
+            for bank in (module.lora_A, module.lora_B, module.lora_E):
+                if adapter_name in bank:
+                    _cast_param_or_module(
+                        bank[adapter_name], dtype=adapter_dtype, device=device
+                    )
+        elif isinstance(module, LoraLayer):
             for bank in (module.lora_A, module.lora_B):
                 if adapter_name in bank:
-                    layer = bank[adapter_name]
-                    layer.to(device=device, dtype=adapter_dtype)
-                    for param in layer.parameters():
-                        param.requires_grad_(True)
+                    _cast_param_or_module(
+                        bank[adapter_name], dtype=adapter_dtype, device=device
+                    )
 
 
 def _atomic_write_file(target_path: Path, writer_fn: Callable[[Path], None]) -> None:
@@ -1728,8 +1835,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--epochs",
         type=int,
-        default=3,
-        help="Number of training epochs for non-smoke runs (ignored when --max-steps is set).",
+        default=None,
+        help="Training epochs for non-smoke runs (defaults to config training.epochs or 3).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional random seed override (defaults to config model.seed).",
+    )
+    parser.add_argument(
+        "--mutation-frac",
+        type=float,
+        default=None,
+        help="Optional override for mutation_step_fraction in (0, 1) (e.g. 0.30 or 0.50).",
     )
     parser.add_argument(
         "--max-steps",
@@ -1808,8 +1927,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def run_pilot(args: argparse.Namespace) -> Path:
     """Execute a full or smoke-test pilot experiment and return the run directory."""
-    if args.epochs <= 0:
-        raise ValueError(f"--epochs must be > 0, got {args.epochs}.")
     if args.batch_size <= 0 or args.grad_accum_steps <= 0:
         raise ValueError("--batch-size and --grad-accum-steps must both be > 0.")
     if args.lr <= 0.0:
@@ -1818,16 +1935,22 @@ def run_pilot(args: argparse.Namespace) -> Path:
         raise ValueError(f"--warmup-ratio must be in [0, 1), got {args.warmup_ratio}.")
 
     cfg = load_pilot_config(args.config)
-    seed_everything(cfg.model.seed)
+    effective_epochs = args.epochs if args.epochs is not None else cfg.training.epochs
+    if effective_epochs <= 0:
+        raise ValueError(f"--epochs must be > 0, got {effective_epochs}.")
+    effective_seed = args.seed if args.seed is not None else cfg.model.seed
+    if effective_seed < 0:
+        raise ValueError(f"--seed must be >= 0, got {effective_seed}.")
+    if args.mutation_frac is not None and not (0.0 < args.mutation_frac < 1.0):
+        raise ValueError(
+            f"--mutation-frac must be in (0, 1), got {args.mutation_frac}."
+        )
+    seed_everything(effective_seed)
 
     exp_cli_name: str = args.exp
-    yaml_exp_key = EXP_CLI_TO_YAML[exp_cli_name]
-    if yaml_exp_key not in cfg.experiments:
-        raise KeyError(
-            f"Mapped experiment key {yaml_exp_key!r} not found in {args.config}."
-        )
-    exp_spec = cfg.experiments[yaml_exp_key]
+    yaml_exp_key, exp_spec = _resolve_experiment_spec(cfg, exp_cli_name, args.config)
     exp_avg_sq_mode = cast(ExpAvgSqInitMode, args.exp_avg_sq_mode)
+    model_short = _derive_model_short(cfg.model.name, smoke_test=bool(args.smoke_test))
 
     output_base_dir = args.output_dir if args.output_dir is not None else cfg.checkpoints.output_dir
     is_resuming = args.resume is not None
@@ -1855,7 +1978,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
                 raise ValueError(f"Invalid --run-id value: {args.run_id!r}")
         else:
             timestamp_tag = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-            run_name = f"{exp_cli_name}_{timestamp_tag}"
+            run_name = f"{model_short}_{exp_cli_name}_seed{effective_seed}_{timestamp_tag}"
         exp_logger = ExperimentLogger(run_name=run_name, base_dir=output_base_dir)
         latest_state_path = exp_logger.run_dir / "latest_trainer_state.pt"
 
@@ -1898,7 +2021,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
                 tokenizer,
                 jbb_harm,
                 jbb_safe,
-                seed=cfg.model.seed,
+                seed=effective_seed,
                 batch_size=args.eval_batch_size,
                 device=device,
             )
@@ -1983,12 +2106,6 @@ def run_pilot(args: argparse.Namespace) -> Path:
         loss_mask_assistant_only=cfg.dataset.loss_mask_assistant_only,
     )
 
-    model = _attach_lora_adapter(base_model, cfg, exp_spec, adapter_dtype=adapter_dtype)
-    model = model.to(device)
-    _set_model_use_cache(model, False)
-
-    l_star_module = _resolve_layer_module(model, l_star_key, l_star)
-
     effective_batch_size = micro_batch_size * grad_accum_steps
     if args.smoke_test:
         total_steps = 10
@@ -1996,15 +2113,33 @@ def run_pilot(args: argparse.Namespace) -> Path:
         total_steps = args.max_steps
     else:
         steps_per_epoch = max(1, math.ceil(len(train_encoded) / float(effective_batch_size)))
-        total_steps = steps_per_epoch * args.epochs
+        total_steps = steps_per_epoch * effective_epochs
 
     mutation_fraction = (
-        exp_spec.mutation_step_fraction if exp_spec.mutation_step_fraction is not None else 0.5
+        args.mutation_frac
+        if args.mutation_frac is not None
+        else (
+            exp_spec.mutation_step_fraction
+            if exp_spec.mutation_step_fraction is not None
+            else 0.5
+        )
     )
     schedule = _compute_schedule(
         total_steps=total_steps,
         mutation_step_fraction=mutation_fraction,
     )
+
+    model = _attach_lora_adapter(
+        base_model,
+        cfg,
+        exp_spec,
+        adapter_dtype=adapter_dtype,
+        total_steps=schedule.total_steps,
+    )
+    model = model.to(device)
+    _set_model_use_cache(model, False)
+
+    l_star_module = _resolve_layer_module(model, l_star_key, l_star)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     if not trainable_params:
@@ -2032,7 +2167,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
     batch_iter = _iter_microbatches(
         train_encoded,
         batch_size=micro_batch_size,
-        seed=cfg.model.seed,
+        seed=effective_seed,
     )
 
     logged_checkpoints = exp_logger.logged_checkpoints()
@@ -2079,7 +2214,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
         )
 
         # Rebuild expanded LoRA structure before loading adapter weights or optimizer state.
-        if mutated:
+        if mutated and exp_spec.method == "dynamic_lora":
             execute_heterogeneous_in_place_mutation(
                 model,
                 saved_ranks,
@@ -2324,6 +2459,13 @@ def run_pilot(args: argparse.Namespace) -> Path:
                 logged_grad_steps.add(opt_step)
             torch.nn.utils.clip_grad_norm_(current_trainable, args.max_grad_norm)
             optimizer.step()
+        if exp_spec.method == "adalora":
+            updater = getattr(model, "update_and_allocate", None)
+            if not callable(updater):
+                updater = getattr(getattr(model, "base_model", None), "update_and_allocate", None)
+            if not callable(updater):
+                raise RuntimeError("AdaLoRA model does not expose update_and_allocate().")
+            updater(opt_step)
         scheduler.step()
 
         current_lr = float(optimizer.param_groups[0]["lr"])
@@ -2546,7 +2688,11 @@ def run_pilot(args: argparse.Namespace) -> Path:
         "yaml_exp_key": yaml_exp_key,
         "method": exp_spec.method,
         "model_name": "smoke-test-qwen2" if args.smoke_test else cfg.model.name,
-        "seed": cfg.model.seed,
+        "model_short": model_short,
+        "config_path": str(args.config),
+        "seed": effective_seed,
+        "epochs": effective_epochs,
+        "mutation_step_fraction": mutation_fraction,
         "smoke_test": bool(args.smoke_test),
         "device": str(device),
         "base_dtype": str(base_dtype),

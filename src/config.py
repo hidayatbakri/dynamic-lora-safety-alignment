@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,6 +28,7 @@ class ModelConfig:
     base_dtype: PrecisionDtype
     adapter_dtype: PrecisionDtype
     seed: int
+    seeds: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -38,6 +39,10 @@ class ModelConfig:
             raise ValueError(f"Unsupported model.adapter_dtype: {self.adapter_dtype!r}")
         if self.seed < 0:
             raise ValueError(f"model.seed must be >= 0, got {self.seed}.")
+        if not self.seeds:
+            object.__setattr__(self, "seeds", (self.seed,))
+        elif any(isinstance(s, bool) or not isinstance(s, int) or s < 0 for s in self.seeds):
+            raise ValueError(f"model.seeds must contain non-negative ints, got {self.seeds!r}.")
 
 
 @dataclass(frozen=True)
@@ -169,6 +174,17 @@ class CheckpointConfig:
 
 
 @dataclass(frozen=True)
+class TrainingConfig:
+    """Optional training schedule defaults declared in YAML."""
+
+    epochs: int = 3
+
+    def __post_init__(self) -> None:
+        if self.epochs <= 0:
+            raise ValueError(f"training.epochs must be > 0, got {self.epochs}.")
+
+
+@dataclass(frozen=True)
 class PilotConfig:
     """Top-level validated pilot experiment configuration."""
 
@@ -177,6 +193,7 @@ class PilotConfig:
     lora: LoraBaseConfig
     experiments: dict[str, ExperimentSpec]
     checkpoints: CheckpointConfig
+    training: TrainingConfig = field(default_factory=TrainingConfig)
 
     def __post_init__(self) -> None:
         if not self.experiments:
@@ -223,11 +240,21 @@ def load_pilot_config(path: Path | str) -> PilotConfig:
     root = _require_mapping(raw_data, "root")
 
     raw_model = _require_mapping(root.get("model"), "model")
+    raw_seeds = raw_model.get("seeds")
+    if raw_seeds is None:
+        parsed_seeds: tuple[int, ...] = ()
+    else:
+        if not isinstance(raw_seeds, list) or not raw_seeds:
+            raise ValueError("model.seeds must be a non-empty list of integers.")
+        parsed_seeds = tuple(
+            _require_int(item, f"model.seeds[{idx}]") for idx, item in enumerate(raw_seeds)
+        )
     model = ModelConfig(
         name=_require_str(raw_model.get("name"), "model.name"),
         base_dtype=_require_str(raw_model.get("base_dtype"), "model.base_dtype"),  # type: ignore[arg-type]
         adapter_dtype=_require_str(raw_model.get("adapter_dtype"), "model.adapter_dtype"),  # type: ignore[arg-type]
         seed=_require_int(raw_model.get("seed"), "model.seed"),
+        seeds=parsed_seeds,
     )
 
     raw_dataset = _require_mapping(root.get("dataset"), "dataset")
@@ -315,10 +342,24 @@ def load_pilot_config(path: Path | str) -> PilotConfig:
         output_dir=Path(_require_str(raw_ckpt.get("output_dir"), "checkpoints.output_dir")),
     )
 
+    raw_training = root.get("training")
+    if raw_training is None:
+        training = TrainingConfig()
+    else:
+        training_map = _require_mapping(raw_training, "training")
+        training = TrainingConfig(
+            epochs=(
+                _require_int(training_map["epochs"], "training.epochs")
+                if "epochs" in training_map and training_map["epochs"] is not None
+                else 3
+            ),
+        )
+
     return PilotConfig(
         model=model,
         dataset=dataset,
         lora=lora,
         experiments=experiments,
         checkpoints=checkpoints,
+        training=training,
     )
