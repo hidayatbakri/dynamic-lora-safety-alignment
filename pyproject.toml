@@ -27,7 +27,8 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/dynamic_lora_safety_alignment"]
+only-include = ["src"]
+sources = ["src"]
 
 [[tool.uv.index]]
 name = "pytorch-cu126"
@@ -42,7 +43,7 @@ torch = [
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-src = ["src", "tests"]
+src = ["src", "tests", "scripts"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
@@ -67,3 +68,4 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]

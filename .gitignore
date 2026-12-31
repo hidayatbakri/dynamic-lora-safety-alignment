@@ -14,6 +14,7 @@ build/
 
 # Local state & secrets
 state/
+.agents/
 .env
 .env.*
 
@@ -25,5 +26,7 @@ state/
 *.ckpt
 checkpoints/
 data/raw/
+data/processed/
 outputs/
 logs/
+runs/
