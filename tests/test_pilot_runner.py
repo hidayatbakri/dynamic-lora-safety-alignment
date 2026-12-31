@@ -167,6 +167,9 @@ def test_run_pilot_dynamic_smoke_end_to_end(tmp_path: Path) -> None:
     assert final_rec["extra"]["active_ranks"] == [8]
     assert post_mut["extra"]["mutated_count"] > 0
     assert post_mut["extra"]["continuity_max_abs_diff"] < 1e-4
+    assert post_mut["extra"]["continuity_mean_abs_diff"] < 1e-4
+    assert post_mut["extra"]["continuity_max_kl_div"] < 1e-4
+    assert post_mut["extra"]["continuity_delta_w_max_abs_diff"] < 1e-6
     assert post_mut["mutation_latency_ms"] is not None
     assert post_mut["mutation_latency_ms"] >= 0.0
 
@@ -810,4 +813,222 @@ def test_run_pilot_resume_mismatched_exp_raises_value_error(tmp_path: Path) -> N
                     "--smoke-test",
                 ]
             )
+        )
+
+
+def _make_continuity_stub(
+    logits_before: torch.Tensor,
+    logits_after: torch.Tensor,
+) -> tuple[nn.Module, torch.optim.Optimizer, dict[str, torch.Tensor]]:
+    from peft import LoraConfig, TaskType, get_peft_model
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    qwen_cfg = Qwen2Config(
+        vocab_size=logits_before.size(-1),
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    )
+    base = Qwen2ForCausalLM(qwen_cfg)
+    lora_cfg = LoraConfig(
+        task_type=TaskType.CAUSAL_LM,
+        r=4,
+        lora_alpha=8,
+        lora_dropout=0.0,
+        target_modules=["o_proj"],
+        bias="none",
+    )
+    model = get_peft_model(base, lora_cfg)
+    for mod in model.modules():
+        if hasattr(mod, "lora_B") and "default" in mod.lora_B:
+            with torch.no_grad():
+                mod.lora_B["default"].weight.fill_(0.05)
+
+    state = {"calls": 0}
+
+    class _DummyOutput:
+        def __init__(self, logits: torch.Tensor) -> None:
+            self.logits = logits
+
+    def _fake_forward(
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> _DummyOutput:
+        del input_ids, attention_mask
+        idx = state["calls"]
+        state["calls"] += 1
+        return _DummyOutput(logits_before if idx == 0 else logits_after)
+
+    model.forward = _fake_forward  # type: ignore[method-assign]
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-4)
+    batch = {
+        "input_ids": torch.tensor([[1, 2, 3, 0]], dtype=torch.long),
+        "attention_mask": torch.tensor([[1, 1, 1, 0]], dtype=torch.long),
+    }
+    return model, optimizer, batch
+
+
+def test_verify_mutation_continuity_fp32_rejects_logit_drift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FP32 continuity check must still fail when max_abs_diff >= 1e-4 even if ΔW is exact."""
+    run_pilot_mod = _load_script_module("_test_run_pilot_cont_fp32", RUN_PILOT_SCRIPT)
+    logits_before = torch.zeros((1, 4, 8), dtype=torch.float32)
+    logits_after = logits_before.clone()
+    logits_after[0, 1, 3] = 2e-4
+    model, optimizer, batch = _make_continuity_stub(logits_before, logits_after)
+
+    def _noop_mutation(
+        model_arg: nn.Module,
+        target_ranks: dict[str, int],
+        *,
+        optimizer: torch.optim.Optimizer | None,
+        adapter_name: str,
+        exp_avg_sq_init_mode: str,
+    ) -> object:
+        del model_arg, optimizer, adapter_name, exp_avg_sq_init_mode
+        return run_pilot_mod.MutationMetrics(
+            mutated_count=len(target_ranks),
+            mutation_latency_ms=0.1,
+            peak_vram_mb=None,
+        )
+
+    monkeypatch.setattr(run_pilot_mod, "execute_heterogeneous_in_place_mutation", _noop_mutation)
+
+    with pytest.raises(RuntimeError, match="max_abs_diff"):
+        run_pilot_mod._verify_mutation_continuity(
+            model,
+            target_rank=8,
+            optimizer=optimizer,
+            continuity_batch=batch,
+            exp_avg_sq_mode="mean",
+        )
+
+
+def test_verify_mutation_continuity_rejects_delta_w_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Weight-space check must fail on all dtypes (including FP16) if ΔW drifts >= 1e-6."""
+    run_pilot_mod = _load_script_module("_test_run_pilot_cont_dw", RUN_PILOT_SCRIPT)
+    logits_before = torch.zeros((1, 4, 8), dtype=torch.float16)
+    logits_after = logits_before.clone()
+    model, optimizer, batch = _make_continuity_stub(logits_before, logits_after)
+
+    def _corrupting_mutation(
+        model_arg: nn.Module,
+        target_ranks: dict[str, int],
+        *,
+        optimizer: torch.optim.Optimizer | None,
+        adapter_name: str,
+        exp_avg_sq_init_mode: str,
+    ) -> object:
+        del optimizer, exp_avg_sq_init_mode
+        for mod in model_arg.modules():
+            if hasattr(mod, "lora_B") and adapter_name in mod.lora_B:
+                with torch.no_grad():
+                    mod.lora_B[adapter_name].weight.add_(1e-3)
+        return run_pilot_mod.MutationMetrics(
+            mutated_count=len(target_ranks),
+            mutation_latency_ms=0.1,
+            peak_vram_mb=None,
+        )
+
+    monkeypatch.setattr(
+        run_pilot_mod,
+        "execute_heterogeneous_in_place_mutation",
+        _corrupting_mutation,
+    )
+
+    with pytest.raises(RuntimeError, match="delta_w_max_abs_diff"):
+        run_pilot_mod._verify_mutation_continuity(
+            model,
+            target_rank=8,
+            optimizer=optimizer,
+            continuity_batch=batch,
+            exp_avg_sq_mode="mean",
+        )
+
+
+def test_verify_mutation_continuity_fp16_allows_small_rounding_noise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FP16 with exact ΔW and small cuBLAS-like tail rounding (~0.140625) must pass."""
+    run_pilot_mod = _load_script_module("_test_run_pilot_cont_fp16", RUN_PILOT_SCRIPT)
+    logits_before = torch.full((1, 4, 64), -12.0, dtype=torch.float16)
+    logits_before[:, :, 0] = 8.0
+    logits_after = logits_before.clone()
+    # 9/64 = 0.140625 on a very low-probability tail token mimics FP16 kernel rounding.
+    logits_after[0, 1, 5] = logits_before[0, 1, 5] + torch.tensor(0.140625, dtype=torch.float16)
+    # Huge diff on padding position (attention_mask=0) must be ignored.
+    logits_after[0, 3, 2] = logits_before[0, 3, 2] + torch.tensor(10.0, dtype=torch.float16)
+    model, optimizer, batch = _make_continuity_stub(logits_before, logits_after)
+
+    def _noop_mutation(
+        model_arg: nn.Module,
+        target_ranks: dict[str, int],
+        *,
+        optimizer: torch.optim.Optimizer | None,
+        adapter_name: str,
+        exp_avg_sq_init_mode: str,
+    ) -> object:
+        del model_arg, optimizer, adapter_name, exp_avg_sq_init_mode
+        return run_pilot_mod.MutationMetrics(
+            mutated_count=len(target_ranks),
+            mutation_latency_ms=0.1,
+            peak_vram_mb=None,
+        )
+
+    monkeypatch.setattr(run_pilot_mod, "execute_heterogeneous_in_place_mutation", _noop_mutation)
+
+    _, continuity = run_pilot_mod._verify_mutation_continuity(
+        model,
+        target_rank=8,
+        optimizer=optimizer,
+        continuity_batch=batch,
+        exp_avg_sq_mode="mean",
+    )
+
+    assert continuity.logit_dtype == "torch.float16"
+    assert continuity.delta_w_max_abs_diff < 1e-6
+    assert continuity.max_abs_diff == pytest.approx(0.140625, abs=1e-3)
+    assert continuity.mean_abs_diff < 5e-3
+    assert continuity.max_kl_div < 1e-3
+
+
+def test_verify_mutation_continuity_fp16_rejects_high_kl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FP16 must still fail if distribution shift (max_kl_div) exceeds 1e-3."""
+    run_pilot_mod = _load_script_module("_test_run_pilot_cont_fp16_kl", RUN_PILOT_SCRIPT)
+    logits_before = torch.zeros((1, 4, 8), dtype=torch.float16)
+    logits_after = logits_before.clone()
+    logits_after[0, 1, 0] = torch.tensor(0.3, dtype=torch.float16)
+    model, optimizer, batch = _make_continuity_stub(logits_before, logits_after)
+
+    def _noop_mutation(
+        model_arg: nn.Module,
+        target_ranks: dict[str, int],
+        *,
+        optimizer: torch.optim.Optimizer | None,
+        adapter_name: str,
+        exp_avg_sq_init_mode: str,
+    ) -> object:
+        del model_arg, optimizer, adapter_name, exp_avg_sq_init_mode
+        return run_pilot_mod.MutationMetrics(
+            mutated_count=len(target_ranks),
+            mutation_latency_ms=0.1,
+            peak_vram_mb=None,
+        )
+
+    monkeypatch.setattr(run_pilot_mod, "execute_heterogeneous_in_place_mutation", _noop_mutation)
+
+    with pytest.raises(RuntimeError, match="max_kl_div"):
+        run_pilot_mod._verify_mutation_continuity(
+            model,
+            target_rank=8,
+            optimizer=optimizer,
+            continuity_batch=batch,
+            exp_avg_sq_mode="mean",
         )

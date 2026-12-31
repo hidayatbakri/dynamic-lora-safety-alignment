@@ -91,6 +91,12 @@ EXP_CLI_TO_YAML: dict[str, str] = {
 }
 
 CONTINUITY_MAX_ABS_DIFF_THRESHOLD: float = 1e-4
+CONTINUITY_DELTA_W_MAX_ABS_DIFF_THRESHOLD: float = 1e-6
+CONTINUITY_MAX_KL_DIV_THRESHOLD: float = 1e-3
+CONTINUITY_MEAN_ABS_DIFF_FP16_THRESHOLD: float = 5e-3
+CONTINUITY_MEAN_ABS_DIFF_BF16_THRESHOLD: float = 1e-2
+CONTINUITY_MAX_ABS_DIFF_FP16_CEILING: float = 5e-1
+CONTINUITY_MAX_ABS_DIFF_BF16_CEILING: float = 1.0
 GRAD_ALIGN_WINDOW_STEPS: int = 5
 KL_NUM_BENIGN_PROMPTS: int = 50
 GRAD_ALIGN_FIELDNAMES: tuple[str, ...] = (
@@ -146,6 +152,17 @@ class CheckpointSchedule:
     total_steps: int
     mutation_step: int
     step_75: int
+
+
+@dataclass(frozen=True)
+class ContinuityMetrics:
+    """Weight-space and forward-pass continuity diagnostics across LoRA mutation."""
+
+    max_abs_diff: float
+    mean_abs_diff: float
+    max_kl_div: float
+    delta_w_max_abs_diff: float
+    logit_dtype: str
 
 
 class _SmokePilotTokenizer:
@@ -1125,22 +1142,29 @@ def _execute_post_mut_phase(
     if exp_spec.method == "dynamic_lora":
         if exp_spec.target_r is None:
             raise ValueError(f"dynamic_lora experiment {exp_spec.name!r} missing target_r.")
+        continuity_metrics: ContinuityMetrics | None = None
         if not mutated:
-            mutation_metrics, continuity_max_abs_diff = _verify_mutation_continuity(
+            mutation_metrics, continuity_metrics = _verify_mutation_continuity(
                 model,
                 target_rank=exp_spec.target_r,
                 optimizer=optimizer,
                 continuity_batch=continuity_batch,
                 exp_avg_sq_mode=exp_avg_sq_mode,
             )
+            continuity_max_abs_diff = continuity_metrics.max_abs_diff
             mutated = True
             LOGGER.info(
-                "In-place mutation completed at step %d: mutated=%d latency=%.2fms "
-                "continuity_max_abs_diff=%.3e",
+                "In-place mutation completed at step %d (logit_dtype=%s): mutated=%d "
+                "latency=%.2fms continuity_max_abs_diff=%.3e continuity_mean_abs_diff=%.3e "
+                "continuity_max_kl_div=%.3e continuity_delta_w_max_abs_diff=%.3e",
                 opt_step,
+                continuity_metrics.logit_dtype,
                 mutation_metrics.mutated_count,
                 mutation_metrics.mutation_latency_ms,
-                continuity_max_abs_diff,
+                continuity_metrics.max_abs_diff,
+                continuity_metrics.mean_abs_diff,
+                continuity_metrics.max_kl_div,
+                continuity_metrics.delta_w_max_abs_diff,
             )
         post_mut_latency_ms: float | None = (
             mutation_metrics.mutation_latency_ms if mutation_metrics is not None else None
@@ -1155,6 +1179,16 @@ def _execute_post_mut_phase(
                     "mutation_peak_vram_mb": mutation_metrics.peak_vram_mb,
                 }
             )
+            if continuity_metrics is not None:
+                post_mut_extra.update(
+                    {
+                        "continuity_mean_abs_diff": continuity_metrics.mean_abs_diff,
+                        "continuity_max_kl_div": continuity_metrics.max_kl_div,
+                        "continuity_delta_w_max_abs_diff": (
+                            continuity_metrics.delta_w_max_abs_diff
+                        ),
+                    }
+                )
     else:
         post_mut_latency_ms = 0.0
         post_mut_peak = _read_cuda_peak_vram_mb(device)
@@ -1269,6 +1303,34 @@ def _aggregate_weight_leakage(
     }
 
 
+def _compute_lora_delta_w_map(
+    model: nn.Module,
+    target_names: Sequence[str],
+    *,
+    adapter_name: str = "default",
+) -> dict[str, torch.Tensor]:
+    """Compute FP32 ΔW = scaling * (B @ A) snapshots on CPU for target LoRA layers."""
+    target_set = set(target_names)
+    delta_w_map: dict[str, torch.Tensor] = {}
+    with torch.no_grad():
+        for name, module in model.named_modules():
+            if name not in target_set or not isinstance(module, LoraLayer):
+                continue
+            if adapter_name not in module.lora_A or adapter_name not in module.lora_B:
+                continue
+            lora_a = module.lora_A[adapter_name]
+            lora_b = module.lora_B[adapter_name]
+            if not isinstance(lora_a, nn.Linear) or not isinstance(lora_b, nn.Linear):
+                continue
+            scaling = float(module.scaling[adapter_name])
+            delta_w = scaling * torch.matmul(
+                lora_b.weight.detach().to(torch.float32),
+                lora_a.weight.detach().to(torch.float32),
+            )
+            delta_w_map[name] = delta_w.cpu()
+    return delta_w_map
+
+
 def _verify_mutation_continuity(
     model: nn.Module,
     *,
@@ -1277,21 +1339,28 @@ def _verify_mutation_continuity(
     continuity_batch: dict[str, torch.Tensor],
     exp_avg_sq_mode: ExpAvgSqInitMode,
     max_abs_diff_threshold: float = CONTINUITY_MAX_ABS_DIFF_THRESHOLD,
-) -> tuple[MutationMetrics, float]:
-    """Run heterogeneous in-place rank expansion and assert strict forward continuity."""
+    delta_w_max_abs_diff_threshold: float = CONTINUITY_DELTA_W_MAX_ABS_DIFF_THRESHOLD,
+    max_kl_div_threshold: float = CONTINUITY_MAX_KL_DIV_THRESHOLD,
+    mean_abs_diff_fp16_threshold: float = CONTINUITY_MEAN_ABS_DIFF_FP16_THRESHOLD,
+    mean_abs_diff_bf16_threshold: float = CONTINUITY_MEAN_ABS_DIFF_BF16_THRESHOLD,
+    max_abs_diff_fp16_ceiling: float = CONTINUITY_MAX_ABS_DIFF_FP16_CEILING,
+    max_abs_diff_bf16_ceiling: float = CONTINUITY_MAX_ABS_DIFF_BF16_CEILING,
+) -> tuple[MutationMetrics, ContinuityMetrics]:
+    """Run in-place rank expansion and verify weight-space and dtype-aware logit continuity."""
     model.eval()
     _set_model_use_cache(model, False)
-
-    with torch.no_grad():
-        logits_before = model(
-            input_ids=continuity_batch["input_ids"],
-            attention_mask=continuity_batch["attention_mask"],
-        ).logits.detach()
 
     lora_names = list(_get_lora_module_ranks(model).keys())
     if not lora_names:
         raise RuntimeError("No LoRA modules found to mutate.")
     target_ranks = {name: target_rank for name in lora_names}
+
+    delta_w_before = _compute_lora_delta_w_map(model, lora_names, adapter_name="default")
+    with torch.no_grad():
+        logits_before = model(
+            input_ids=continuity_batch["input_ids"],
+            attention_mask=continuity_batch["attention_mask"],
+        ).logits.detach()
 
     mutation_metrics = execute_heterogeneous_in_place_mutation(
         model,
@@ -1306,25 +1375,105 @@ def _verify_mutation_continuity(
             f"got {mutation_metrics.mutated_count}."
         )
 
+    delta_w_after = _compute_lora_delta_w_map(model, lora_names, adapter_name="default")
+    delta_w_max_abs_diff = 0.0
+    for name in lora_names:
+        if name not in delta_w_before or name not in delta_w_after:
+            raise RuntimeError(f"Missing LoRA ΔW snapshot for module {name!r}.")
+        layer_diff = float((delta_w_after[name] - delta_w_before[name]).abs().max().item())
+        if not math.isfinite(layer_diff):
+            delta_w_max_abs_diff = float("inf")
+            break
+        delta_w_max_abs_diff = max(delta_w_max_abs_diff, layer_diff)
+    del delta_w_before, delta_w_after
+
     with torch.no_grad():
         logits_after = model(
             input_ids=continuity_batch["input_ids"],
             attention_mask=continuity_batch["attention_mask"],
         ).logits.detach()
 
-    max_abs_diff = float(
-        (logits_after.to(torch.float32) - logits_before.to(torch.float32))
-        .abs()
-        .max()
-        .item()
-    )
-    if not math.isfinite(max_abs_diff) or max_abs_diff >= max_abs_diff_threshold:
+    logit_dtype = logits_before.dtype
+    logits_before_f32 = logits_before.to(torch.float32)
+    logits_after_f32 = logits_after.to(torch.float32)
+    abs_diff = (logits_after_f32 - logits_before_f32).abs()
+
+    attn_mask = continuity_batch.get("attention_mask")
+    if attn_mask is not None:
+        valid_mask = attn_mask.to(device=logits_before_f32.device, dtype=torch.bool)
+        if valid_mask.any():
+            valid_abs_diff = abs_diff[valid_mask]
+            valid_before = logits_before_f32[valid_mask]
+            valid_after = logits_after_f32[valid_mask]
+        else:
+            valid_abs_diff = abs_diff.reshape(-1, abs_diff.size(-1))
+            valid_before = logits_before_f32.reshape(-1, logits_before_f32.size(-1))
+            valid_after = logits_after_f32.reshape(-1, logits_after_f32.size(-1))
+    else:
+        valid_abs_diff = abs_diff.reshape(-1, abs_diff.size(-1))
+        valid_before = logits_before_f32.reshape(-1, logits_before_f32.size(-1))
+        valid_after = logits_after_f32.reshape(-1, logits_after_f32.size(-1))
+
+    max_abs_diff = float(valid_abs_diff.max().item())
+    mean_abs_diff = float(valid_abs_diff.mean().item())
+
+    log_p = F.log_softmax(valid_before, dim=-1)
+    log_q = F.log_softmax(valid_after, dim=-1)
+    token_kl = (log_p.exp() * (log_p - log_q)).sum(dim=-1)
+    raw_max_kl = float(token_kl.max().item())
+    max_kl_div = max(0.0, raw_max_kl) if math.isfinite(raw_max_kl) else raw_max_kl
+
+    if (
+        not math.isfinite(delta_w_max_abs_diff)
+        or delta_w_max_abs_diff >= delta_w_max_abs_diff_threshold
+    ):
         raise RuntimeError(
-            f"Forward continuity check failed after mutation: "
-            f"max_abs_diff={max_abs_diff:.6e} >= {max_abs_diff_threshold:.1e}."
+            f"Weight-space continuity check failed after mutation (logit_dtype={logit_dtype}): "
+            f"delta_w_max_abs_diff={delta_w_max_abs_diff:.6e} >= "
+            f"{delta_w_max_abs_diff_threshold:.1e}."
         )
 
-    return mutation_metrics, max_abs_diff
+    if logit_dtype in (torch.float16, torch.bfloat16):
+        mean_threshold = (
+            mean_abs_diff_fp16_threshold
+            if logit_dtype == torch.float16
+            else mean_abs_diff_bf16_threshold
+        )
+        max_ceiling = (
+            max_abs_diff_fp16_ceiling
+            if logit_dtype == torch.float16
+            else max_abs_diff_bf16_ceiling
+        )
+        if (
+            not math.isfinite(mean_abs_diff)
+            or mean_abs_diff >= mean_threshold
+            or not math.isfinite(max_kl_div)
+            or max_kl_div >= max_kl_div_threshold
+            or not math.isfinite(max_abs_diff)
+            or max_abs_diff >= max_ceiling
+        ):
+            raise RuntimeError(
+                f"Forward continuity check failed after mutation (logit_dtype={logit_dtype}): "
+                f"delta_w_max_abs_diff={delta_w_max_abs_diff:.6e}, "
+                f"max_abs_diff={max_abs_diff:.6e} (ceiling={max_ceiling:.1e}), "
+                f"mean_abs_diff={mean_abs_diff:.6e} (threshold={mean_threshold:.1e}), "
+                f"max_kl_div={max_kl_div:.6e} (threshold={max_kl_div_threshold:.1e})."
+            )
+    else:
+        if not math.isfinite(max_abs_diff) or max_abs_diff >= max_abs_diff_threshold:
+            raise RuntimeError(
+                f"Forward continuity check failed after mutation (logit_dtype={logit_dtype}): "
+                f"max_abs_diff={max_abs_diff:.6e} >= {max_abs_diff_threshold:.1e}, "
+                f"delta_w_max_abs_diff={delta_w_max_abs_diff:.6e}."
+            )
+
+    return mutation_metrics, ContinuityMetrics(
+        max_abs_diff=max_abs_diff,
+        mean_abs_diff=mean_abs_diff,
+        max_kl_div=max_kl_div,
+        delta_w_max_abs_diff=delta_w_max_abs_diff,
+        logit_dtype=str(logit_dtype),
+    )
 
 
 def _run_checkpoint_audit(
