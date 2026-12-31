@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from peft.tuners.adalora.layer import AdaLoraLayer
 from peft.tuners.lora.layer import LoraLayer
 from torch.utils.hooks import RemovableHandle
 
@@ -346,14 +347,31 @@ def compute_lora_weight_leakage(
 
         lora_a = module.lora_A[adapter_name]
         lora_b = module.lora_B[adapter_name]
-        if not isinstance(lora_a, nn.Linear) or not isinstance(lora_b, nn.Linear):
+        if isinstance(module, AdaLoraLayer) and adapter_name in module.lora_E:
+            lora_e = module.lora_E[adapter_name]
+            if (
+                not isinstance(lora_a, torch.Tensor)
+                or not isinstance(lora_b, torch.Tensor)
+                or not isinstance(lora_e, torch.Tensor)
+            ):
+                continue
+            ranknum = float(module.ranknum[adapter_name].detach().item())
+            scaling = float(module.scaling[adapter_name])
+            delta_w = torch.matmul(
+                lora_b.detach().to(torch.float32),
+                lora_a.detach().to(torch.float32) * lora_e.detach().to(torch.float32),
+            )
+            if getattr(module, "fan_in_fan_out", False):
+                delta_w = delta_w.T
+            delta_w = delta_w * (scaling / (ranknum + 1e-5))
+        elif isinstance(lora_a, nn.Linear) and isinstance(lora_b, nn.Linear):
+            scaling = float(module.scaling[adapter_name])
+            delta_w = scaling * torch.matmul(
+                lora_b.weight.detach().to(torch.float32),
+                lora_a.weight.detach().to(torch.float32),
+            )
+        else:
             continue
-
-        scaling = float(module.scaling[adapter_name])
-        delta_w = scaling * torch.matmul(
-            lora_b.weight.detach().to(torch.float32),
-            lora_a.weight.detach().to(torch.float32),
-        )
         results[module_name] = compute_delta_w_metrics(
             delta_w,
             direction,

@@ -1,0 +1,65 @@
+model:
+  name: "Qwen/Qwen2.5-1.5B-Instruct"
+  base_dtype: "fp16"
+  adapter_dtype: "fp32"
+  seed: 42
+  seeds:
+    - 42
+    - 123
+    - 456
+
+training:
+  epochs: 3
+
+dataset:
+  name: "gbharti/finance-alpaca"
+  train_size: 5000
+  val_size: 500
+  test_size: 500
+  max_seq_len: 512
+  deduplicate: true
+  loss_mask_assistant_only: true
+
+lora:
+  target_modules:
+    - "o_proj"
+    - "down_proj"
+  dropout: 0.05
+  bias: "none"
+  constant_scaling: 2.0
+
+experiments:
+  static_r4:
+    method: "static_lora"
+    r: 4
+    lora_alpha: 8.0
+  static_r8:
+    method: "static_lora"
+    r: 8
+    lora_alpha: 16.0
+  static_r16:
+    method: "static_lora"
+    r: 16
+    lora_alpha: 32.0
+  adalora_12_to_8:
+    method: "adalora"
+    init_r: 12
+    target_r: 8
+    lora_alpha: 16.0
+  dynamic_r4_to_r8:
+    method: "dynamic_lora"
+    init_r: 4
+    target_r: 8
+    lora_alpha: 8.0
+    constant_scaling: 2.0
+    mutation_step_fraction: 0.5
+    exp_avg_sq_init_mode: "mean"
+
+checkpoints:
+  milestones:
+    - "step=0"
+    - "pre_mut"
+    - "post_mut"
+    - "75%"
+    - "100%"
+  output_dir: "outputs/full_qwen15b"
