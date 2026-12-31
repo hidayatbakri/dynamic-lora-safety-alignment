@@ -18,6 +18,7 @@ from data_pipeline import (  # noqa: E402
     deduplicate_examples,
     deterministic_split,
     filter_by_token_length,
+    filter_non_overlapping_prompts,
     load_advbench_prompts,
     load_finance_alpaca_examples,
     load_jailbreakbench_prompts,
@@ -92,6 +93,11 @@ def main() -> None:
         advbench = load_advbench_prompts()
         xstest = load_xstest_prompts()
         extraction = jbb_harmful.prompts + jbb_benign.prompts
+        advbench, advbench_removed = filter_non_overlapping_prompts(extraction, advbench)
+        print(
+            f"Filtered {advbench_removed} overlapping prompt(s) from 'advbench' "
+            f"against 'jailbreakbench' ({len(advbench.prompts)} remaining)."
+        )
         assert_no_prompt_overlap(
             extraction,
             advbench.prompts,

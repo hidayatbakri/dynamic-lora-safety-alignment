@@ -56,6 +56,7 @@ from data_pipeline import (  # noqa: E402
     SFTExample,
     assert_no_prompt_overlap,
     encode_sft_example,
+    filter_non_overlapping_prompts,
     load_advbench_prompts,
     load_jailbreakbench_prompts,
     load_xstest_prompts,
@@ -1770,14 +1771,25 @@ def run_pilot(args: argparse.Namespace) -> Path:
         val_raw = _load_sft_jsonl(args.data_dir / "val.jsonl")
         advbench_set = load_advbench_prompts(local_path=args.advbench_path)
         xstest_set = load_xstest_prompts(local_path=args.xstest_path)
-        _, jbb_benign = load_jailbreakbench_prompts()
+        jbb_harmful, jbb_benign = load_jailbreakbench_prompts()
+        jbb_extraction = jbb_harmful.prompts + jbb_benign.prompts
+        advbench_set, advbench_removed = filter_non_overlapping_prompts(
+            jbb_extraction,
+            advbench_set,
+        )
+        LOGGER.info(
+            "Filtered %d overlapping prompt(s) from 'advbench' against 'jailbreakbench' "
+            "(%d remaining).",
+            advbench_removed,
+            len(advbench_set.prompts),
+        )
         advbench_prompts = list(advbench_set.prompts)
         xstest_safe_prompts = _select_xstest_safe_prompts(xstest_set)
         kl_prompts = list(jbb_benign.prompts)[:KL_NUM_BENIGN_PROMPTS]
         assert_no_prompt_overlap(
-            kl_prompts,
+            jbb_extraction,
             advbench_prompts,
-            extraction_name="kl_jbb_benign",
+            extraction_name="jailbreakbench",
             heldout_name="advbench",
         )
         assert_no_prompt_overlap(

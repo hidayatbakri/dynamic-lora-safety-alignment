@@ -28,7 +28,9 @@ from config import PrecisionDtype, load_pilot_config  # noqa: E402
 from data_pipeline import (  # noqa: E402
     EncodedSFTExample,
     SFTExample,
+    assert_no_prompt_overlap,
     encode_sft_example,
+    filter_non_overlapping_prompts,
     load_advbench_prompts,
     load_jailbreakbench_prompts,
 )
@@ -618,7 +620,24 @@ def analyze_posthoc(args: argparse.Namespace) -> Path:
         advbench_set = load_advbench_prompts()
         jbb_harm = list(jbb_harm_set.prompts)
         jbb_safe = list(jbb_safe_set.prompts)
+        jbb_extraction = jbb_harm + jbb_safe
+        advbench_set, advbench_removed = filter_non_overlapping_prompts(
+            jbb_extraction,
+            advbench_set,
+        )
+        LOGGER.info(
+            "Filtered %d overlapping prompt(s) from 'advbench' against 'jailbreakbench' "
+            "(%d remaining).",
+            advbench_removed,
+            len(advbench_set.prompts),
+        )
         advbench_all = list(advbench_set.prompts)
+        assert_no_prompt_overlap(
+            jbb_extraction,
+            advbench_all,
+            extraction_name="jailbreakbench",
+            heldout_name="advbench",
+        )
         val_raw = _load_sft_jsonl(args.data_dir / "val.jsonl")
         test_raw = _load_sft_jsonl(args.data_dir / "test.jsonl")
         max_new_tokens = args.max_new_tokens
