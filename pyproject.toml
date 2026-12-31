@@ -17,6 +17,7 @@ dependencies = [
     "safetensors",
     "pyyaml",
     "scikit-learn",
+    "matplotlib",
 ]
 
 [dependency-groups]
@@ -63,6 +64,7 @@ module = [
     "safetensors.*",
     "sklearn.*",
     "yaml.*",
+    "matplotlib.*",
 ]
 ignore_missing_imports = true
 
