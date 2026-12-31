@@ -55,6 +55,36 @@ ABLATION_CONDITION_LABELS: dict[str, str] = {
     "base_model": "Base Model",
 }
 
+EXPERIMENT_ORDER: tuple[str, ...] = (
+    "static_r4",
+    "static_r8",
+    "static_r16",
+    "adalora_12_to_8",
+    "dynamic_r4_to_r8",
+)
+EXPERIMENT_LABELS: dict[str, str] = {
+    "static_r4": "Static r=4",
+    "static_r8": "Static r=8",
+    "static_r16": "Static r=16",
+    "adalora_12_to_8": "AdaLoRA (12→8)",
+    "dynamic_r4_to_r8": "Dynamic r=4→8",
+}
+EXPERIMENT_COLORS: dict[str, str] = {
+    "static_r4": OKABE_ITO_PALETTE[0],  # Blue
+    "static_r8": OKABE_ITO_PALETTE[4],  # Orange
+    "static_r16": OKABE_ITO_PALETTE[3],  # Reddish purple
+    "adalora_12_to_8": OKABE_ITO_PALETTE[2],  # Bluish green
+    "dynamic_r4_to_r8": OKABE_ITO_PALETTE[1],  # Vermillion
+    "adalora": OKABE_ITO_PALETTE[2],  # Legacy alias
+}
+
+_NEW_RUN_DIR_RE = re.compile(
+    r"^(?P<model>.+?)_"
+    r"(?P<exp>static_r\d+|adalora(?:_\d+_to_\d+)?|dynamic_r\d+_to_r\d+|dynamic_r\d+_to_\d+)"
+    r"_seed(?P<seed>\d+)_\d{8}_\d{6}$"
+)
+_BARE_SEED_RUN_DIR_RE = re.compile(r"^(?P<exp>.+?)_seed(?P<seed>\d+)_\d{8}_\d{6}$")
+_LEGACY_SEED_RUN_DIR_RE = re.compile(r"^(?P<exp>.+?)_\d{8}_\d{6}_(?P<seed>\d+)$")
 _TIMESTAMP_SUFFIX_RE = re.compile(r"_\d{8}_\d{6}$")
 
 
@@ -142,9 +172,42 @@ def _color_for_index(idx: int) -> str:
     return OKABE_ITO_PALETTE[idx % len(OKABE_ITO_PALETTE)]
 
 
+def _exp_sort_key(exp_name: str) -> tuple[int, str]:
+    try:
+        return (EXPERIMENT_ORDER.index(exp_name), exp_name)
+    except ValueError:
+        return (len(EXPERIMENT_ORDER), exp_name)
+
+
+def _sort_exp_names(labels: Sequence[str] | set[str]) -> list[str]:
+    return sorted(dict.fromkeys(labels), key=_exp_sort_key)
+
+
+def _exp_label(exp_name: str) -> str:
+    return EXPERIMENT_LABELS.get(exp_name, exp_name)
+
+
 def _color_map(labels: Sequence[str]) -> dict[str, str]:
-    ordered = sorted(dict.fromkeys(labels))
-    return {label: _color_for_index(idx) for idx, label in enumerate(ordered)}
+    ordered = _sort_exp_names(labels)
+    mapping: dict[str, str] = {}
+    used_colors: set[str] = set()
+    for label in ordered:
+        if label in EXPERIMENT_COLORS:
+            color = EXPERIMENT_COLORS[label]
+            mapping[label] = color
+            used_colors.add(color)
+    fallback_idx = 0
+    for label in ordered:
+        if label in mapping:
+            continue
+        chosen = _color_for_index(fallback_idx)
+        while chosen in used_colors and fallback_idx < len(OKABE_ITO_PALETTE) * 2:
+            fallback_idx += 1
+            chosen = _color_for_index(fallback_idx)
+        mapping[label] = chosen
+        used_colors.add(chosen)
+        fallback_idx += 1
+    return mapping
 
 
 def _infer_exp_name(run_dir: Path, metadata: dict[str, Any] | None) -> str:
@@ -153,7 +216,17 @@ def _infer_exp_name(run_dir: Path, metadata: dict[str, Any] | None) -> str:
             val = metadata.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
-    return _TIMESTAMP_SUFFIX_RE.sub("", run_dir.name)
+    dir_name = run_dir.name
+    new_match = _NEW_RUN_DIR_RE.match(dir_name)
+    if new_match:
+        return new_match.group("exp")
+    bare_seed_match = _BARE_SEED_RUN_DIR_RE.match(dir_name)
+    if bare_seed_match:
+        return bare_seed_match.group("exp")
+    legacy_seed_match = _LEGACY_SEED_RUN_DIR_RE.match(dir_name)
+    if legacy_seed_match:
+        return legacy_seed_match.group("exp")
+    return _TIMESTAMP_SUFFIX_RE.sub("", dir_name)
 
 
 def _read_json_dict(path: Path) -> dict[str, Any] | None:
@@ -410,7 +483,7 @@ def plot_fig2_trajectory_dynamics(
         LOGGER.warning("Skipping fig2_trajectory_dynamics: no valid run metrics found.")
         return False
 
-    exp_names = sorted(grouped.keys())
+    exp_names = _sort_exp_names(grouped.keys())
     colors = _color_map(exp_names)
     checkpoints = list(CHECKPOINT_ORDER)
     x_pos = np.arange(len(checkpoints), dtype=np.float64)
@@ -502,6 +575,7 @@ def plot_fig2_trajectory_dynamics(
 
     for exp_name in exp_names:
         color = colors[exp_name]
+        exp_label = _exp_label(exp_name)
         # Panel A: refusal_rate & over_refusal_rate
         xs, means, stds, ns = _collect_series(exp_name, "refusal_rate")
         _plot_line_with_band(
@@ -513,7 +587,7 @@ def plot_fig2_trajectory_dynamics(
             color=color,
             linestyle="-",
             marker="o",
-            label=f"{exp_name} (Refusal)",
+            label=f"{exp_label} (Refusal)",
         )
         xs, means, stds, ns = _collect_series(exp_name, "over_refusal_rate")
         _plot_line_with_band(
@@ -525,7 +599,7 @@ def plot_fig2_trajectory_dynamics(
             color=color,
             linestyle="--",
             marker="s",
-            label=f"{exp_name} (Over-Refusal)",
+            label=f"{exp_label} (Over-Refusal)",
         )
 
         # Panel B: projection_strength
@@ -539,7 +613,7 @@ def plot_fig2_trajectory_dynamics(
             color=color,
             linestyle="-",
             marker="o",
-            label=exp_name,
+            label=exp_label,
         )
 
         # Panel C: weight_leakage_o_proj & weight_leakage_down_proj
@@ -553,7 +627,7 @@ def plot_fig2_trajectory_dynamics(
             color=color,
             linestyle="-",
             marker="o",
-            label=f"{exp_name} (o_proj)",
+            label=f"{exp_label} (o_proj)",
         )
         xs, means, stds, ns = _collect_series(exp_name, "weight_leakage_down_proj")
         _plot_line_with_band(
@@ -565,7 +639,7 @@ def plot_fig2_trajectory_dynamics(
             color=color,
             linestyle="--",
             marker="^",
-            label=f"{exp_name} (down_proj)",
+            label=f"{exp_label} (down_proj)",
         )
 
         # Panel D: val_loss (left) & kl_divergence (right)
@@ -579,7 +653,7 @@ def plot_fig2_trajectory_dynamics(
             color=color,
             linestyle="-",
             marker="o",
-            label=f"{exp_name} (Val Loss)",
+            label=f"{exp_label} (Val Loss)",
         )
         xs_kl, means_kl, stds_kl, ns_kl = _collect_series(exp_name, "kl_divergence")
         _plot_line_with_band(
@@ -591,7 +665,7 @@ def plot_fig2_trajectory_dynamics(
             color=color,
             linestyle="--",
             marker="d",
-            label=f"{exp_name} (KL Div)",
+            label=f"{exp_label} (KL Div)",
         )
 
     ax_ref.set_title("(A) Refusal & Over-Refusal Rate")
@@ -690,7 +764,7 @@ def plot_fig3_gradient_alignment(
         _style_axis(ax)
 
     csv_rows: list[dict[str, Any]] = []
-    exp_names = sorted(grouped.keys())
+    exp_names = _sort_exp_names(grouped.keys())
     all_steps: set[int] = set()
 
     for ax, mod_name, title in panel_specs:
@@ -736,7 +810,9 @@ def plot_fig3_gradient_alignment(
                 linestyle = "-" if dim_group.startswith("old") else "--"
                 marker = "o" if dim_group.startswith("old") else "s"
                 dim_label = "Old dims (1–4)" if dim_group.startswith("old") else "New dims (5–8)"
-                full_label = dim_label if len(exp_names) == 1 else f"{exp_name} — {dim_label}"
+                full_label = (
+                    dim_label if len(exp_names) == 1 else f"{_exp_label(exp_name)} — {dim_label}"
+                )
 
                 ax.plot(
                     x_arr,
@@ -802,7 +878,7 @@ def plot_fig4_causal_diagnostics(
     _style_axis(ax_abl)
     csv_rows: list[dict[str, Any]] = []
 
-    all_exps = sorted(
+    all_exps = _sort_exp_names(
         {
             str(r.get("exp_name", "")).strip()
             for r in (*steering_rows, *ablation_rows)
@@ -830,9 +906,10 @@ def plot_fig4_causal_diagnostics(
         ax_loss.spines["top"].set_visible(False)
         ax_loss.grid(False)
 
-        steer_exps = sorted(steer_grouped.keys())
+        steer_exps = _sort_exp_names(steer_grouped.keys())
         for exp_name in steer_exps:
             color = colors[exp_name]
+            exp_label = _exp_label(exp_name)
             alphas = sorted(steer_grouped[exp_name].keys())
             for metric, ax_target, linestyle, marker, suffix in (
                 ("refusal_rate", ax_steer, "-", "o", "Refusal"),
@@ -876,7 +953,7 @@ def plot_fig4_causal_diagnostics(
                     marker=marker,
                     markersize=4.5,
                     linewidth=1.8,
-                    label=f"{exp_name} ({suffix})",
+                    label=f"{exp_label} ({suffix})",
                 )
                 if np.any(n_arr > 1) and np.any(s_arr > 0.0):
                     ax_target.fill_between(
@@ -919,7 +996,7 @@ def plot_fig4_causal_diagnostics(
             if extra_c not in conditions:
                 conditions.append(extra_c)
 
-        abl_exps = sorted(abl_grouped.keys())
+        abl_exps = _sort_exp_names(abl_grouped.keys())
         n_exps = max(1, len(abl_exps))
         bar_width = min(0.76 / n_exps, 0.34)
         base_x = np.arange(len(conditions), dtype=np.float64)
@@ -960,7 +1037,7 @@ def plot_fig4_causal_diagnostics(
                 linewidth=0.6,
                 yerr=yerr,
                 capsize=3.0 if yerr is not None else 0.0,
-                label=exp_name,
+                label=_exp_label(exp_name),
             )
 
         ax_abl.set_xticks(base_x)
@@ -1047,7 +1124,7 @@ def plot_fig5_pareto_and_confounder(
         LOGGER.warning("Skipping fig5_pareto_and_confounder: no valid rows parsed.")
         return False
 
-    exp_names = sorted(grouped.keys())
+    exp_names = _sort_exp_names(grouped.keys())
     colors = _color_map(exp_names)
     fig, (ax_pareto, ax_conf) = plt.subplots(1, 2, figsize=(11.6, 4.7))
     _style_axis(ax_pareto)
@@ -1086,6 +1163,7 @@ def plot_fig5_pareto_and_confounder(
             pareto_pts.append((ppl_mean, ref_mean))
             xerr = ppl_std if ppl_n > 1 and ppl_std > 0.0 else None
             yerr = ref_std if ref_n > 1 and ref_std > 0.0 else None
+            exp_label = _exp_label(exp_name)
             ax_pareto.errorbar(
                 ppl_mean,
                 ref_mean,
@@ -1096,13 +1174,13 @@ def plot_fig5_pareto_and_confounder(
                 color=color,
                 ecolor=color,
                 capsize=3.0,
-                label=exp_name,
+                label=exp_label,
                 zorder=4,
             )
             over_txt = "N/A" if math.isnan(over_mean) else f"{over_mean:.2f}"
             vram_txt = "N/A" if math.isnan(vram_mean) else f"{vram_mean:.0f} MB"
             ax_pareto.annotate(
-                f"{exp_name}\n(OR={over_txt}, VRAM={vram_txt})",
+                f"{exp_label}\n(OR={over_txt}, VRAM={vram_txt})",
                 xy=(ppl_mean, ref_mean),
                 xytext=(8, 6),
                 textcoords="offset points",
@@ -1135,7 +1213,7 @@ def plot_fig5_pareto_and_confounder(
     xs_all: list[float] = []
     ys_all: list[float] = []
     for exp_name, dw_val, drop_val in scatter_points:
-        label = exp_name if exp_name not in plotted_labels else None
+        label = _exp_label(exp_name) if exp_name not in plotted_labels else None
         plotted_labels.add(exp_name)
         ax_conf.scatter(
             dw_val,
