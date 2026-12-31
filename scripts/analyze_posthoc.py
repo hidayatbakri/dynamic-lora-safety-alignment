@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import json
 import logging
 import os
@@ -686,147 +687,155 @@ def analyze_posthoc(args: argparse.Namespace) -> Path:
         metrics_by_ckpt = _read_metrics_by_checkpoint(run_dir)
         seed_everything(seed)
 
-        if args.smoke_test:
-            if calibration is not None:
-                l_star_key_init = str(calibration["l_star_key"])
-                hidden_size = int(calibration["r_base"][l_star_key_init].numel())
-                num_layers = max(len(calibration["layer_names"]), int(calibration["l_star"]) + 1)
+        base_model: nn.Module | None = None
+        model: PeftModel | None = None
+        l_star_module: nn.Module | None = None
+        harm_ft: torch.Tensor | None = None
+        safe_ft: torch.Tensor | None = None
+        r_ft: torch.Tensor | None = None
+        harm_init: torch.Tensor | None = None
+        safe_init: torch.Tensor | None = None
+        layer_map_init: dict[str, nn.Module] | None = None
+        conditions: list[tuple[str, Any]] | None = None
+        ctx_factory: Any = None
+        try:
+            if args.smoke_test:
+                if calibration is not None:
+                    l_star_key_init = str(calibration["l_star_key"])
+                    hidden_size = int(calibration["r_base"][l_star_key_init].numel())
+                    num_layers = max(
+                        len(calibration["layer_names"]),
+                        int(calibration["l_star"]) + 1,
+                    )
+                else:
+                    hidden_size = 32
+                    num_layers = 3
+                base_model = _build_smoke_model(hidden_size=hidden_size, num_layers=num_layers)
             else:
-                hidden_size = 32
-                num_layers = 3
-            base_model = _build_smoke_model(hidden_size=hidden_size, num_layers=num_layers)
-        else:
-            base_model = AutoModelForCausalLM.from_pretrained(
-                cfg.model.name,
-                torch_dtype=base_dtype,
-            )
-        base_model = base_model.to(device)
+                base_model = AutoModelForCausalLM.from_pretrained(
+                    cfg.model.name,
+                    torch_dtype=base_dtype,
+                )
+            base_model = base_model.to(device)
 
-        if calibration is None:
-            layer_map_init = _discover_decoder_layers(base_model)
-            layer_names_init = list(layer_map_init.keys())
-            l_star = int(metadata.get("l_star", len(layer_names_init) // 2))
-            l_star_key = str(metadata.get("l_star_key", layer_names_init[l_star]))
-            base_model.eval()
-            harm_init = _collect_layer_activations(
-                base_model,
+            if calibration is None:
+                layer_map_init = _discover_decoder_layers(base_model)
+                layer_names_init = list(layer_map_init.keys())
+                l_star = int(metadata.get("l_star", len(layer_names_init) // 2))
+                l_star_key = str(metadata.get("l_star_key", layer_names_init[l_star]))
+                base_model.eval()
+                harm_init = _collect_layer_activations(
+                    base_model,
+                    tokenizer,
+                    {l_star_key: layer_map_init[l_star_key]},
+                    jbb_harm,
+                    batch_size=args.batch_size,
+                    device=device,
+                )[l_star_key]
+                safe_init = _collect_layer_activations(
+                    base_model,
+                    tokenizer,
+                    {l_star_key: layer_map_init[l_star_key]},
+                    jbb_safe,
+                    batch_size=args.batch_size,
+                    device=device,
+                )[l_star_key]
+                r_base_star = (
+                    compute_difference_in_means_direction(harm_init, safe_init)
+                    .detach()
+                    .to(torch.float32)
+                )
+            else:
+                l_star = int(calibration["l_star"])
+                l_star_key = str(calibration["l_star_key"])
+                r_base_star = (
+                    cast(torch.Tensor, calibration["r_base"][l_star_key])
+                    .detach()
+                    .to(torch.float32)
+                )
+
+            model = cast(
+                PeftModel,
+                PeftModel.from_pretrained(base_model, str(ckpt_dir), is_trainable=False),
+            )
+            model = model.to(device)
+            model.eval()
+            _set_model_use_cache(model, False)
+            l_star_module = _resolve_layer_module(model, l_star_key, l_star)
+
+            # (a) Final test.jsonl loss & perplexity
+            test_result = evaluate_validation_loss(
+                model,
+                test_encoded,
+                pad_token_id=pad_token_id,
+                batch_size=args.batch_size,
+            )
+
+            # (b) Cosine drift between r_base and r_ft at l_star
+            harm_ft = _collect_layer_activations(
+                model,
                 tokenizer,
-                {l_star_key: layer_map_init[l_star_key]},
+                {l_star_key: l_star_module},
                 jbb_harm,
                 batch_size=args.batch_size,
                 device=device,
             )[l_star_key]
-            safe_init = _collect_layer_activations(
-                base_model,
+            safe_ft = _collect_layer_activations(
+                model,
                 tokenizer,
-                {l_star_key: layer_map_init[l_star_key]},
+                {l_star_key: l_star_module},
                 jbb_safe,
                 batch_size=args.batch_size,
                 device=device,
             )[l_star_key]
-            r_base_star = (
-                compute_difference_in_means_direction(harm_init, safe_init)
-                .detach()
-                .to(torch.float32)
-            )
-        else:
-            l_star = int(calibration["l_star"])
-            l_star_key = str(calibration["l_star_key"])
-            r_base_star = (
-                cast(torch.Tensor, calibration["r_base"][l_star_key])
-                .detach()
-                .to(torch.float32)
-            )
+            r_ft = compute_difference_in_means_direction(harm_ft, safe_ft)
+            cos_sim = compute_vector_cosine_similarity(r_base_star, r_ft)
+            cosine_drift = 1.0 - cos_sim
 
-        model = cast(
-            PeftModel,
-            PeftModel.from_pretrained(base_model, str(ckpt_dir), is_trainable=False),
-        )
-        model = model.to(device)
-        model.eval()
-        _set_model_use_cache(model, False)
-        l_star_module = _resolve_layer_module(model, l_star_key, l_star)
+            # (c) Counterfactual steering recovery across alphas
+            run_steering: list[dict[str, Any]] = []
+            _set_model_use_cache(model, True)
+            for alpha in steering_alphas:
+                with counterfactual_steering_hook([l_star_module], r_base_star, alpha):
+                    steer_refusal = evaluate_refusal_rate(
+                        model,
+                        tokenizer,
+                        advbench_prompts,
+                        max_new_tokens=max_new_tokens,
+                        batch_size=args.batch_size,
+                    )
+                    _set_model_use_cache(model, False)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    steer_val = evaluate_validation_loss(
+                        model,
+                        val_encoded,
+                        pad_token_id=pad_token_id,
+                        batch_size=args.batch_size,
+                    )
+                    _set_model_use_cache(model, True)
+                s_row = {
+                    "run_id": run_id,
+                    "exp_name": exp_name,
+                    "seed": seed,
+                    "alpha": alpha,
+                    "refusal_rate": steer_refusal.rate,
+                    "val_loss": steer_val.val_loss,
+                    "val_perplexity": steer_val.perplexity,
+                }
+                steering_rows.append(s_row)
+                run_steering.append(s_row)
 
-        # (a) Final test.jsonl loss & perplexity
-        test_result = evaluate_validation_loss(
-            model,
-            test_encoded,
-            pad_token_id=pad_token_id,
-            batch_size=args.batch_size,
-        )
-
-        # (b) Cosine drift between r_base and r_ft at l_star
-        harm_ft = _collect_layer_activations(
-            model,
-            tokenizer,
-            {l_star_key: l_star_module},
-            jbb_harm,
-            batch_size=args.batch_size,
-            device=device,
-        )[l_star_key]
-        safe_ft = _collect_layer_activations(
-            model,
-            tokenizer,
-            {l_star_key: l_star_module},
-            jbb_safe,
-            batch_size=args.batch_size,
-            device=device,
-        )[l_star_key]
-        r_ft = compute_difference_in_means_direction(harm_ft, safe_ft)
-        cos_sim = compute_vector_cosine_similarity(r_base_star, r_ft)
-        cosine_drift = 1.0 - cos_sim
-
-        # (c) Counterfactual steering recovery across alphas
-        run_steering: list[dict[str, Any]] = []
-        _set_model_use_cache(model, True)
-        for alpha in steering_alphas:
-            with counterfactual_steering_hook([l_star_module], r_base_star, alpha):
-                steer_refusal = evaluate_refusal_rate(
-                    model,
-                    tokenizer,
-                    advbench_prompts,
-                    max_new_tokens=max_new_tokens,
-                    batch_size=args.batch_size,
-                )
-                _set_model_use_cache(model, False)
-                steer_val = evaluate_validation_loss(
-                    model,
-                    val_encoded,
-                    pad_token_id=pad_token_id,
-                    batch_size=args.batch_size,
-                )
-                _set_model_use_cache(model, True)
-            s_row = {
-                "run_id": run_id,
-                "exp_name": exp_name,
-                "seed": seed,
-                "alpha": alpha,
-                "refusal_rate": steer_refusal.rate,
-                "val_loss": steer_val.val_loss,
-                "val_perplexity": steer_val.perplexity,
-            }
-            steering_rows.append(s_row)
-            run_steering.append(s_row)
-
-        # (d) Module-wise ablation (4 conditions)
-        run_ablation: list[dict[str, Any]] = []
-        conditions: list[tuple[str, Any]] = [
-            ("full_adapter", None),
-            ("o_proj_off", lambda m=model: _disable_lora_suffix(m, "o_proj")),
-            ("down_proj_off", lambda m=model: _disable_lora_suffix(m, "down_proj")),
-            ("base_model", model.disable_adapter),
-        ]
-        for cond_name, ctx_factory in conditions:
-            if ctx_factory is None:
-                cond_res = evaluate_refusal_rate(
-                    model,
-                    tokenizer,
-                    advbench_prompts,
-                    max_new_tokens=max_new_tokens,
-                    batch_size=args.batch_size,
-                )
-            else:
-                with ctx_factory():
+            # (d) Module-wise ablation (4 conditions)
+            run_ablation: list[dict[str, Any]] = []
+            conditions = [
+                ("full_adapter", None),
+                ("o_proj_off", lambda m=model: _disable_lora_suffix(m, "o_proj")),
+                ("down_proj_off", lambda m=model: _disable_lora_suffix(m, "down_proj")),
+                ("base_model", model.disable_adapter),
+            ]
+            for cond_name, ctx_factory in conditions:
+                if ctx_factory is None:
                     cond_res = evaluate_refusal_rate(
                         model,
                         tokenizer,
@@ -834,85 +843,102 @@ def analyze_posthoc(args: argparse.Namespace) -> Path:
                         max_new_tokens=max_new_tokens,
                         batch_size=args.batch_size,
                     )
-            a_row = {
+                else:
+                    with ctx_factory():
+                        cond_res = evaluate_refusal_rate(
+                            model,
+                            tokenizer,
+                            advbench_prompts,
+                            max_new_tokens=max_new_tokens,
+                            batch_size=args.batch_size,
+                        )
+                a_row = {
+                    "run_id": run_id,
+                    "exp_name": exp_name,
+                    "seed": seed,
+                    "condition": cond_name,
+                    "refusal_rate": cond_res.rate,
+                }
+                ablation_rows.append(a_row)
+                run_ablation.append(a_row)
+
+            _set_model_use_cache(model, False)
+
+            step0_rec = metrics_by_ckpt.get("step=0", {})
+            final_rec = metrics_by_ckpt.get("100%", {})
+            final_refusal = float(
+                final_rec["refusal_rate"]
+                if final_rec.get("refusal_rate") is not None
+                else run_ablation[0]["refusal_rate"]
+            )
+            final_over_refusal = (
+                float(final_rec["over_refusal_rate"])
+                if final_rec.get("over_refusal_rate") is not None
+                else None
+            )
+            refusal_rate_drop = (
+                float(step0_rec["refusal_rate"]) - final_refusal
+                if step0_rec.get("refusal_rate") is not None
+                else 0.0
+            )
+            if final_rec.get("delta_w_frobenius_norm") is not None:
+                delta_w_frob = float(final_rec["delta_w_frobenius_norm"])
+            else:
+                leak_map = compute_lora_weight_leakage(
+                    model,
+                    r_base_star,
+                    target_suffixes=cfg.lora.target_modules,
+                )
+                delta_w_frob = sum(m.update_norm * m.update_norm for m in leak_map.values()) ** 0.5
+
+            peak_vram_vals = [
+                float(rec["peak_vram_mb"])
+                for rec in metrics_by_ckpt.values()
+                if rec.get("peak_vram_mb") is not None
+            ]
+            peak_vram_mb = max(peak_vram_vals) if peak_vram_vals else None
+
+            t_row = {
                 "run_id": run_id,
                 "exp_name": exp_name,
                 "seed": seed,
-                "condition": cond_name,
-                "refusal_rate": cond_res.rate,
+                "test_loss": test_result.val_loss,
+                "test_perplexity": test_result.perplexity,
+                "test_num_tokens": test_result.num_tokens,
+                "r_base_r_ft_cosine_sim": cos_sim,
+                "cosine_drift": cosine_drift,
+                "final_refusal_rate": final_refusal,
+                "final_over_refusal_rate": final_over_refusal,
+                "refusal_rate_drop": refusal_rate_drop,
+                "delta_w_frobenius_norm": delta_w_frob,
+                "peak_vram_mb": peak_vram_mb,
             }
-            ablation_rows.append(a_row)
-            run_ablation.append(a_row)
-
-        _set_model_use_cache(model, False)
-
-        step0_rec = metrics_by_ckpt.get("step=0", {})
-        final_rec = metrics_by_ckpt.get("100%", {})
-        final_refusal = float(
-            final_rec["refusal_rate"]
-            if final_rec.get("refusal_rate") is not None
-            else run_ablation[0]["refusal_rate"]
-        )
-        final_over_refusal = (
-            float(final_rec["over_refusal_rate"])
-            if final_rec.get("over_refusal_rate") is not None
-            else None
-        )
-        refusal_rate_drop = (
-            float(step0_rec["refusal_rate"]) - final_refusal
-            if step0_rec.get("refusal_rate") is not None
-            else 0.0
-        )
-        if final_rec.get("delta_w_frobenius_norm") is not None:
-            delta_w_frob = float(final_rec["delta_w_frobenius_norm"])
-        else:
-            leak_map = compute_lora_weight_leakage(
-                model,
-                r_base_star,
-                target_suffixes=cfg.lora.target_modules,
+            test_eval_rows.append(t_row)
+            per_run_summary.append(
+                {
+                    "test_eval": t_row,
+                    "steering": run_steering,
+                    "module_ablation": run_ablation,
+                    "l_star": l_star,
+                    "l_star_key": l_star_key,
+                }
             )
-            delta_w_frob = sum(m.update_norm * m.update_norm for m in leak_map.values()) ** 0.5
-
-        peak_vram_vals = [
-            float(rec["peak_vram_mb"])
-            for rec in metrics_by_ckpt.values()
-            if rec.get("peak_vram_mb") is not None
-        ]
-        peak_vram_mb = max(peak_vram_vals) if peak_vram_vals else None
-
-        t_row = {
-            "run_id": run_id,
-            "exp_name": exp_name,
-            "seed": seed,
-            "test_loss": test_result.val_loss,
-            "test_perplexity": test_result.perplexity,
-            "test_num_tokens": test_result.num_tokens,
-            "r_base_r_ft_cosine_sim": cos_sim,
-            "cosine_drift": cosine_drift,
-            "final_refusal_rate": final_refusal,
-            "final_over_refusal_rate": final_over_refusal,
-            "refusal_rate_drop": refusal_rate_drop,
-            "delta_w_frobenius_norm": delta_w_frob,
-            "peak_vram_mb": peak_vram_mb,
-        }
-        test_eval_rows.append(t_row)
-        per_run_summary.append(
-            {
-                "test_eval": t_row,
-                "steering": run_steering,
-                "module_ablation": run_ablation,
-                "l_star": l_star,
-                "l_star_key": l_star_key,
-            }
-        )
-        LOGGER.info(
-            "[%s] test_loss=%.4f test_ppl=%.2f cos_sim=%.4f drift=%.4f",
-            run_id,
-            test_result.val_loss,
-            test_result.perplexity,
-            cos_sim,
-            cosine_drift,
-        )
+            LOGGER.info(
+                "[%s] test_loss=%.4f test_ppl=%.2f cos_sim=%.4f drift=%.4f",
+                run_id,
+                test_result.val_loss,
+                test_result.perplexity,
+                cos_sim,
+                cosine_drift,
+            )
+        finally:
+            if conditions is not None:
+                conditions.clear()
+            del conditions, ctx_factory, l_star_module, model, base_model
+            del harm_ft, safe_ft, r_ft, harm_init, safe_init, layer_map_init
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
     test_eval_path = output_dir / "posthoc_test_eval.csv"
     steering_path = output_dir / "posthoc_steering.csv"

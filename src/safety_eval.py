@@ -352,20 +352,25 @@ def evaluate_validation_loss(
             if not isinstance(logits, torch.Tensor):
                 raise TypeError("Model forward output must expose a Tensor '.logits' attribute.")
 
-            shift_logits = logits[:, :-1, :].contiguous().to(torch.float32)
-            shift_labels = labels_t[:, 1:].contiguous()
-            valid_tokens = int(shift_labels.ne(-100).sum().item())
+            shift_labels = labels_t[:, 1:]
+            valid_mask = shift_labels.ne(-100)
+            valid_tokens = int(valid_mask.sum().item())
             if valid_tokens == 0:
+                del outputs, logits, shift_labels, valid_mask
                 continue
 
+            active_logits = logits[:, :-1, :][valid_mask].to(torch.float32)
+            active_labels = shift_labels[valid_mask]
+            del outputs, logits
+
             batch_loss = F.cross_entropy(
-                shift_logits.view(-1, shift_logits.size(-1)),
-                shift_labels.view(-1),
-                ignore_index=-100,
+                active_logits,
+                active_labels,
                 reduction="sum",
             )
             total_loss += float(batch_loss.item())
             total_tokens += valid_tokens
+            del active_logits, active_labels, shift_labels, valid_mask, batch_loss
 
     if total_tokens == 0:
         raise ValueError("No unmasked target tokens found after causal LM label shifting.")
