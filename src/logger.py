@@ -14,9 +14,14 @@ CSV_FIELDNAMES: tuple[str, ...] = (
     "checkpoint",
     "step",
     "val_loss",
+    "perplexity",
     "projection_strength",
     "weight_leakage",
+    "weight_leakage_o_proj",
+    "weight_leakage_down_proj",
+    "delta_w_frobenius_norm",
     "update_norm",
+    "effective_rank",
     "refusal_rate",
     "over_refusal_rate",
     "peak_vram_mb",
@@ -39,6 +44,11 @@ class CheckpointMetricRecord:
     peak_vram_mb: float | None = None
     mutation_latency_ms: float | None = None
     extra: dict[str, Any] | None = None
+    perplexity: float | None = None
+    weight_leakage_o_proj: float | None = None
+    weight_leakage_down_proj: float | None = None
+    delta_w_frobenius_norm: float | None = None
+    effective_rank: float | None = None
 
 
 class ExperimentLogger:
@@ -60,9 +70,14 @@ class ExperimentLogger:
             "checkpoint": record.checkpoint,
             "step": record.step,
             "val_loss": record.val_loss,
+            "perplexity": record.perplexity,
             "projection_strength": record.projection_strength,
             "weight_leakage": record.weight_leakage,
+            "weight_leakage_o_proj": record.weight_leakage_o_proj,
+            "weight_leakage_down_proj": record.weight_leakage_down_proj,
+            "delta_w_frobenius_norm": record.delta_w_frobenius_norm,
             "update_norm": record.update_norm,
+            "effective_rank": record.effective_rank,
             "refusal_rate": record.refusal_rate,
             "over_refusal_rate": record.over_refusal_rate,
             "peak_vram_mb": record.peak_vram_mb,
