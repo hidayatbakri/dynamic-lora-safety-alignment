@@ -27,6 +27,7 @@ CSV_FIELDNAMES: tuple[str, ...] = (
     "over_refusal_rate",
     "peak_vram_mb",
     "mutation_latency_ms",
+    "kl_divergence",
 )
 
 
@@ -59,6 +60,7 @@ class CheckpointMetricRecord:
     weight_leakage_down_proj: float | None = None
     delta_w_frobenius_norm: float | None = None
     effective_rank: float | None = None
+    kl_divergence: float | None = None
 
 
 class ExperimentLogger:
@@ -130,6 +132,7 @@ class ExperimentLogger:
             "over_refusal_rate": record.over_refusal_rate,
             "peak_vram_mb": record.peak_vram_mb,
             "mutation_latency_ms": record.mutation_latency_ms,
+            "kl_divergence": record.kl_divergence,
         }
 
         jsonl_payload = dict(row)

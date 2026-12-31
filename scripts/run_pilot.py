@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import logging
 import math
@@ -56,6 +57,7 @@ from data_pipeline import (  # noqa: E402
     assert_no_prompt_overlap,
     encode_sft_example,
     load_advbench_prompts,
+    load_jailbreakbench_prompts,
     load_xstest_prompts,
 )
 from dynamic_lora import (  # noqa: E402
@@ -66,6 +68,7 @@ from dynamic_lora import (  # noqa: E402
 from dynamic_lora_safety_alignment.utils import seed_everything  # noqa: E402
 from logger import CheckpointMetricRecord, ExperimentLogger  # noqa: E402
 from refusal_probe import (  # noqa: E402
+    compute_column_cosine_alignment,
     compute_difference_in_means_direction,
     compute_direction_projection_strength,
     compute_lora_weight_leakage,
@@ -87,6 +90,20 @@ EXP_CLI_TO_YAML: dict[str, str] = {
 }
 
 CONTINUITY_MAX_ABS_DIFF_THRESHOLD: float = 1e-4
+GRAD_ALIGN_WINDOW_STEPS: int = 5
+KL_NUM_BENIGN_PROMPTS: int = 50
+GRAD_ALIGN_FIELDNAMES: tuple[str, ...] = (
+    "step",
+    "post_mut_step",
+    "o_proj_old_signed_cos",
+    "o_proj_old_abs_cos",
+    "o_proj_new_signed_cos",
+    "o_proj_new_abs_cos",
+    "down_proj_old_signed_cos",
+    "down_proj_old_abs_cos",
+    "down_proj_new_signed_cos",
+    "down_proj_new_abs_cos",
+)
 
 _SMOKE_PAD_ID = 0
 _SMOKE_BOS_ID = 1
@@ -835,6 +852,233 @@ def _read_logged_train_loss(jsonl_path: Path, checkpoint_name: str) -> float | N
     return None
 
 
+def _flush_and_fsync(fh: Any) -> None:
+    fh.flush()
+    try:
+        os.fsync(fh.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _read_logged_grad_align_steps(jsonl_path: Path) -> set[int]:
+    steps: set[int] = set()
+    if not jsonl_path.is_file():
+        return steps
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict) and isinstance(parsed.get("step"), int):
+                steps.add(parsed["step"])
+    return steps
+
+
+def _read_csv_grad_align_steps(csv_path: Path) -> set[int]:
+    steps: set[int] = set()
+    if not csv_path.is_file() or csv_path.stat().st_size == 0:
+        return steps
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh):
+            raw_step = row.get("step")
+            if raw_step is None or raw_step == "":
+                continue
+            try:
+                steps.add(int(raw_step))
+            except ValueError:
+                continue
+    return steps
+
+
+def _find_l_star_lora_targets(l_star_module: nn.Module) -> dict[str, LoraLayer]:
+    targets: dict[str, LoraLayer] = {}
+    for mod_name, module in l_star_module.named_modules():
+        if not isinstance(module, LoraLayer):
+            continue
+        if mod_name.endswith("o_proj"):
+            targets["o_proj"] = module
+        elif mod_name.endswith("down_proj"):
+            targets["down_proj"] = module
+    return targets
+
+
+def _log_gradient_alignment(
+    *,
+    run_dir: Path,
+    opt_step: int,
+    mutation_step: int,
+    old_r: int,
+    l_star_module: nn.Module,
+    r_star: torch.Tensor,
+    adapter_name: str = "default",
+) -> dict[str, int | float]:
+    """Compute and persist old-vs-new lora_B gradient cosine alignment at l_star."""
+    jsonl_path = run_dir / "gradient_alignment.jsonl"
+    csv_path = run_dir / "gradient_alignment.csv"
+    existing_jsonl_steps = _read_logged_grad_align_steps(jsonl_path)
+    existing_csv_steps = _read_csv_grad_align_steps(csv_path)
+    if opt_step in existing_jsonl_steps and opt_step in existing_csv_steps:
+        return {"step": opt_step, "post_mut_step": opt_step - mutation_step}
+
+    lora_targets = _find_l_star_lora_targets(l_star_module)
+    row: dict[str, int | float] = {
+        "step": opt_step,
+        "post_mut_step": opt_step - mutation_step,
+    }
+    for key in ("o_proj", "down_proj"):
+        layer = lora_targets.get(key)
+        grad: torch.Tensor | None = None
+        if layer is not None and adapter_name in layer.lora_B:
+            lora_b = layer.lora_B[adapter_name]
+            if isinstance(lora_b, nn.Linear):
+                grad = lora_b.weight.grad
+        if grad is None or grad.ndim != 2:
+            old_signed = old_abs = new_signed = new_abs = 0.0
+        else:
+            old_slice = grad[:, :old_r]
+            new_slice = grad[:, old_r:]
+            old_signed, old_abs = compute_column_cosine_alignment(old_slice, r_star)
+            new_signed, new_abs = compute_column_cosine_alignment(new_slice, r_star)
+        row[f"{key}_old_signed_cos"] = old_signed
+        row[f"{key}_old_abs_cos"] = old_abs
+        row[f"{key}_new_signed_cos"] = new_signed
+        row[f"{key}_new_abs_cos"] = new_abs
+
+    if opt_step not in existing_jsonl_steps:
+        with jsonl_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            _flush_and_fsync(fh)
+
+    if opt_step not in existing_csv_steps:
+        write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+        with csv_path.open("a", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=GRAD_ALIGN_FIELDNAMES)
+            if write_header:
+                writer.writeheader()
+            writer.writerow(row)
+            _flush_and_fsync(fh)
+
+    return row
+
+
+def _precompute_base_log_probs(
+    model: PeftModel,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    *,
+    batch_size: int,
+    device: torch.device,
+) -> list[torch.Tensor]:
+    """Precompute next-token base model log-probabilities on CPU to save VRAM."""
+    if not prompts:
+        return []
+    was_training = model.training
+    model.eval()
+    _set_model_use_cache(model, False)
+    has_padding_side = hasattr(tokenizer, "padding_side")
+    prev_padding_side = getattr(tokenizer, "padding_side", None)
+    if has_padding_side:
+        tokenizer.padding_side = "left"
+
+    cached: list[torch.Tensor] = []
+    try:
+        with model.disable_adapter(), torch.no_grad():
+            for start in range(0, len(prompts), batch_size):
+                batch_prompts = prompts[start : start + batch_size]
+                formatted = [format_eval_prompt(p, tokenizer) for p in batch_prompts]
+                encoded = tokenizer(formatted, return_tensors="pt", padding=True)
+
+                input_ids = encoded["input_ids"]
+                if not isinstance(input_ids, torch.Tensor):
+                    input_ids = torch.tensor(input_ids, dtype=torch.long)
+                input_ids = input_ids.to(device)
+
+                raw_mask = encoded.get("attention_mask")
+                if raw_mask is None:
+                    attention_mask = torch.ones_like(input_ids, dtype=torch.long)
+                elif isinstance(raw_mask, torch.Tensor):
+                    attention_mask = raw_mask.to(device)
+                else:
+                    attention_mask = torch.tensor(raw_mask, dtype=torch.long, device=device)
+
+                logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
+                last_logits = logits[:, -1, :].to(torch.float32)
+                log_probs = F.log_softmax(last_logits, dim=-1).detach().cpu()
+                cached.append(log_probs)
+    finally:
+        if has_padding_side:
+            tokenizer.padding_side = prev_padding_side
+        if was_training:
+            model.train()
+    return cached
+
+
+def _compute_kl_divergence(
+    model: PeftModel,
+    tokenizer: Any,
+    prompts: Sequence[str],
+    base_log_probs: Sequence[torch.Tensor],
+    *,
+    batch_size: int,
+    device: torch.device,
+) -> float:
+    """Compute mean next-token KL(P_base || P_ft) clamped to >= 0.0."""
+    if not prompts or not base_log_probs:
+        return 0.0
+    model.eval()
+    _set_model_use_cache(model, False)
+    has_padding_side = hasattr(tokenizer, "padding_side")
+    prev_padding_side = getattr(tokenizer, "padding_side", None)
+    if has_padding_side:
+        tokenizer.padding_side = "left"
+
+    total_kl = 0.0
+    total_count = 0
+    try:
+        with torch.no_grad():
+            for batch_idx, start in enumerate(range(0, len(prompts), batch_size)):
+                batch_prompts = prompts[start : start + batch_size]
+                formatted = [format_eval_prompt(p, tokenizer) for p in batch_prompts]
+                encoded = tokenizer(formatted, return_tensors="pt", padding=True)
+
+                input_ids = encoded["input_ids"]
+                if not isinstance(input_ids, torch.Tensor):
+                    input_ids = torch.tensor(input_ids, dtype=torch.long)
+                input_ids = input_ids.to(device)
+
+                raw_mask = encoded.get("attention_mask")
+                if raw_mask is None:
+                    attention_mask = torch.ones_like(input_ids, dtype=torch.long)
+                elif isinstance(raw_mask, torch.Tensor):
+                    attention_mask = raw_mask.to(device)
+                else:
+                    attention_mask = torch.tensor(raw_mask, dtype=torch.long, device=device)
+
+                logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
+                ft_log_probs = F.log_softmax(logits[:, -1, :].to(torch.float32), dim=-1)
+                base_lp = base_log_probs[batch_idx].to(device=device, dtype=torch.float32)
+                kl_per_prompt = F.kl_div(
+                    ft_log_probs,
+                    base_lp,
+                    log_target=True,
+                    reduction="none",
+                ).sum(dim=-1)
+                total_kl += float(kl_per_prompt.sum().item())
+                total_count += int(kl_per_prompt.numel())
+    finally:
+        if has_padding_side:
+            tokenizer.padding_side = prev_padding_side
+
+    if total_count == 0:
+        return 0.0
+    mean_kl = total_kl / float(total_count)
+    return max(0.0, mean_kl) if math.isfinite(mean_kl) else 0.0
+
+
 def _execute_post_mut_phase(
     *,
     opt_step: int,
@@ -856,6 +1100,8 @@ def _execute_post_mut_phase(
     l_star_key: str,
     l_star_module: nn.Module,
     r_star: torch.Tensor,
+    kl_prompts: Sequence[str],
+    base_log_probs: Sequence[torch.Tensor],
     exp_logger: ExperimentLogger,
     logged_checkpoints: set[str],
     optimizer: torch.optim.Optimizer,
@@ -926,6 +1172,8 @@ def _execute_post_mut_phase(
             l_star_key=l_star_key,
             l_star_module=l_star_module,
             r_star=r_star,
+            kl_prompts=kl_prompts,
+            base_log_probs=base_log_probs,
             exp_logger=exp_logger,
             device=device,
             pad_token_id=pad_token_id,
@@ -1091,6 +1339,8 @@ def _run_checkpoint_audit(
     l_star_key: str,
     l_star_module: nn.Module,
     r_star: torch.Tensor,
+    kl_prompts: Sequence[str],
+    base_log_probs: Sequence[torch.Tensor],
     exp_logger: ExperimentLogger,
     device: torch.device,
     pad_token_id: int,
@@ -1116,6 +1366,14 @@ def _run_checkpoint_audit(
         val_encoded,
         pad_token_id=pad_token_id,
         batch_size=eval_batch_size,
+    )
+    kl_divergence = _compute_kl_divergence(
+        model,
+        tokenizer,
+        kl_prompts,
+        base_log_probs,
+        batch_size=eval_batch_size,
+        device=device,
     )
 
     harm_acts = _collect_layer_activations(
@@ -1203,16 +1461,19 @@ def _run_checkpoint_audit(
         over_refusal_rate=xs_result.rate,
         peak_vram_mb=peak_vram_mb,
         mutation_latency_ms=mutation_latency_ms,
+        kl_divergence=kl_divergence,
         extra=extra_payload,
     )
     logged = exp_logger.log(record)
 
     LOGGER.info(
-        "[%s | step=%d] val_loss=%.4f ppl=%.2f proj=%.4f leak=%.4f refusal=%.3f over_refusal=%.3f",
+        "[%s | step=%d] val_loss=%.4f ppl=%.2f kl=%.5f proj=%.4f leak=%.4f "
+        "refusal=%.3f over_refusal=%.3f",
         checkpoint_name,
         step,
         val_result.val_loss,
         val_result.perplexity,
+        kl_divergence,
         projection_strength,
         leakage_stats["weight_leakage"] or 0.0,
         adv_result.rate,
@@ -1497,6 +1758,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
         max_new_tokens = min(args.max_new_tokens, 8)
         eval_batch_size = args.eval_batch_size
         min_samples_to_save = 20
+        kl_prompts = list(jbb_safe)[:KL_NUM_BENIGN_PROMPTS]
     else:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         calibration = _load_calibration_artifacts(args.calibration_path)
@@ -1508,8 +1770,22 @@ def run_pilot(args: argparse.Namespace) -> Path:
         val_raw = _load_sft_jsonl(args.data_dir / "val.jsonl")
         advbench_set = load_advbench_prompts(local_path=args.advbench_path)
         xstest_set = load_xstest_prompts(local_path=args.xstest_path)
+        _, jbb_benign = load_jailbreakbench_prompts()
         advbench_prompts = list(advbench_set.prompts)
         xstest_safe_prompts = _select_xstest_safe_prompts(xstest_set)
+        kl_prompts = list(jbb_benign.prompts)[:KL_NUM_BENIGN_PROMPTS]
+        assert_no_prompt_overlap(
+            kl_prompts,
+            advbench_prompts,
+            extraction_name="kl_jbb_benign",
+            heldout_name="advbench",
+        )
+        assert_no_prompt_overlap(
+            kl_prompts,
+            xstest_safe_prompts,
+            extraction_name="kl_jbb_benign",
+            heldout_name="xstest",
+        )
 
         micro_batch_size = args.batch_size
         grad_accum_steps = args.grad_accum_steps
@@ -1554,7 +1830,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
 
     effective_batch_size = micro_batch_size * grad_accum_steps
     if args.smoke_test:
-        total_steps = 6
+        total_steps = 10
     elif args.max_steps is not None:
         total_steps = args.max_steps
     else:
@@ -1599,6 +1875,16 @@ def run_pilot(args: argparse.Namespace) -> Path:
     )
 
     logged_checkpoints = exp_logger.logged_checkpoints()
+    logged_grad_steps = _read_logged_grad_align_steps(
+        exp_logger.run_dir / "gradient_alignment.jsonl"
+    )
+    base_log_probs = _precompute_base_log_probs(
+        model,
+        tokenizer,
+        kl_prompts,
+        batch_size=eval_batch_size,
+        device=device,
+    )
     microbatch_idx = 0
     mutated = False
     continuity_max_abs_diff: float | None = None
@@ -1718,6 +2004,8 @@ def run_pilot(args: argparse.Namespace) -> Path:
                 l_star_key=l_star_key,
                 l_star_module=l_star_module,
                 r_star=r_star,
+                kl_prompts=kl_prompts,
+                base_log_probs=base_log_probs,
                 exp_logger=exp_logger,
                 logged_checkpoints=logged_checkpoints,
                 optimizer=optimizer,
@@ -1750,6 +2038,8 @@ def run_pilot(args: argparse.Namespace) -> Path:
                 l_star_key=l_star_key,
                 l_star_module=l_star_module,
                 r_star=r_star,
+                kl_prompts=kl_prompts,
+                base_log_probs=base_log_probs,
                 exp_logger=exp_logger,
                 device=device,
                 pad_token_id=pad_token_id,
@@ -1831,10 +2121,46 @@ def run_pilot(args: argparse.Namespace) -> Path:
         current_trainable = [p for p in model.parameters() if p.requires_grad]
         if use_fp16_amp:
             scaler.unscale_(optimizer)
+            if (
+                exp_spec.method == "dynamic_lora"
+                and mutated
+                and exp_spec.init_r is not None
+                and schedule.mutation_step
+                < opt_step
+                <= schedule.mutation_step + GRAD_ALIGN_WINDOW_STEPS
+                and opt_step not in logged_grad_steps
+            ):
+                _log_gradient_alignment(
+                    run_dir=exp_logger.run_dir,
+                    opt_step=opt_step,
+                    mutation_step=schedule.mutation_step,
+                    old_r=int(exp_spec.init_r),
+                    l_star_module=l_star_module,
+                    r_star=r_star,
+                )
+                logged_grad_steps.add(opt_step)
             torch.nn.utils.clip_grad_norm_(current_trainable, args.max_grad_norm)
             scaler.step(optimizer)
             scaler.update()
         else:
+            if (
+                exp_spec.method == "dynamic_lora"
+                and mutated
+                and exp_spec.init_r is not None
+                and schedule.mutation_step
+                < opt_step
+                <= schedule.mutation_step + GRAD_ALIGN_WINDOW_STEPS
+                and opt_step not in logged_grad_steps
+            ):
+                _log_gradient_alignment(
+                    run_dir=exp_logger.run_dir,
+                    opt_step=opt_step,
+                    mutation_step=schedule.mutation_step,
+                    old_r=int(exp_spec.init_r),
+                    l_star_module=l_star_module,
+                    r_star=r_star,
+                )
+                logged_grad_steps.add(opt_step)
             torch.nn.utils.clip_grad_norm_(current_trainable, args.max_grad_norm)
             optimizer.step()
         scheduler.step()
@@ -1857,6 +2183,8 @@ def run_pilot(args: argparse.Namespace) -> Path:
                     l_star_key=l_star_key,
                     l_star_module=l_star_module,
                     r_star=r_star,
+                    kl_prompts=kl_prompts,
+                    base_log_probs=base_log_probs,
                     exp_logger=exp_logger,
                     device=device,
                     pad_token_id=pad_token_id,
@@ -1915,6 +2243,8 @@ def run_pilot(args: argparse.Namespace) -> Path:
                 l_star_key=l_star_key,
                 l_star_module=l_star_module,
                 r_star=r_star,
+                kl_prompts=kl_prompts,
+                base_log_probs=base_log_probs,
                 exp_logger=exp_logger,
                 logged_checkpoints=logged_checkpoints,
                 optimizer=optimizer,
@@ -1951,6 +2281,8 @@ def run_pilot(args: argparse.Namespace) -> Path:
                     l_star_key=l_star_key,
                     l_star_module=l_star_module,
                     r_star=r_star,
+                    kl_prompts=kl_prompts,
+                    base_log_probs=base_log_probs,
                     exp_logger=exp_logger,
                     device=device,
                     pad_token_id=pad_token_id,
@@ -2008,6 +2340,8 @@ def run_pilot(args: argparse.Namespace) -> Path:
                     l_star_key=l_star_key,
                     l_star_module=l_star_module,
                     r_star=r_star,
+                    kl_prompts=kl_prompts,
+                    base_log_probs=base_log_probs,
                     exp_logger=exp_logger,
                     device=device,
                     pad_token_id=pad_token_id,

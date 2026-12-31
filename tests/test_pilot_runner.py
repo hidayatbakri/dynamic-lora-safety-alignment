@@ -156,7 +156,7 @@ def test_run_pilot_dynamic_smoke_end_to_end(tmp_path: Path) -> None:
     ]
     assert len(jsonl_records) == 5
     assert [r["checkpoint"] for r in jsonl_records] == EXPECTED_CHECKPOINTS
-    assert [r["step"] for r in jsonl_records] == [0, 3, 3, 5, 6]
+    assert [r["step"] for r in jsonl_records] == [0, 5, 5, 8, 10]
 
     pre_mut = jsonl_records[1]
     post_mut = jsonl_records[2]
@@ -227,7 +227,7 @@ def test_run_pilot_dynamic_smoke_end_to_end(tmp_path: Path) -> None:
 
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     assert metadata["yaml_exp_key"] == "dynamic_r4_to_8"
-    assert metadata["mutation_step"] == 3
+    assert metadata["mutation_step"] == 5
     assert metadata["continuity_max_abs_diff"] < 1e-4
 
 
@@ -348,8 +348,8 @@ def test_logger_backward_compatibility_and_extended_fields(tmp_path: Path) -> No
     assert float(rows[1]["effective_rank"]) == pytest.approx(3.7)
 
 
-def test_colab_notebook_json_and_five_cells() -> None:
-    """Colab notebook must be valid nbformat 4.5 JSON with exactly 5 portable cells."""
+def test_colab_notebook_json_and_six_cells() -> None:
+    """Colab notebook must be valid nbformat 4.5 JSON with exactly 6 portable cells."""
     raw = COLAB_NOTEBOOK_PATH.read_text(encoding="utf-8")
     nb = json.loads(raw)
 
@@ -357,7 +357,7 @@ def test_colab_notebook_json_and_five_cells() -> None:
     assert nb["nbformat_minor"] == 5
     cells = nb["cells"]
     assert isinstance(cells, list)
-    assert len(cells) == 5
+    assert len(cells) == 6
 
     joined_sources = ["".join(cell["source"]) for cell in cells]
     all_text = "\n".join(joined_sources)
@@ -369,6 +369,8 @@ def test_colab_notebook_json_and_five_cells() -> None:
     assert "/content/drive" in joined_sources[0]
     assert "calibration" in joined_sources[0]
     assert "runs" in joined_sources[0]
+    assert "posthoc" in joined_sources[0]
+    assert "figures" in joined_sources[0]
     assert "/content/dynamic_lora_safety_alignment" in joined_sources[1]
     assert "pytest" in joined_sources[2]
     assert "scripts/prepare_data.py" in joined_sources[3]
@@ -382,6 +384,11 @@ def test_colab_notebook_json_and_five_cells() -> None:
     assert "RESUME_RUN_DIR" in joined_sources[4]
     for exp_name in ("static_r4", "static_r8", "dynamic_r4_to_r8"):
         assert exp_name in joined_sources[4]
+    assert "scripts/analyze_posthoc.py" in joined_sources[5]
+    assert "scripts/plot_results.py" in joined_sources[5]
+    assert "posthoc" in joined_sources[5]
+    assert "figures" in joined_sources[5]
+    assert "DRIVE_ROOT" in joined_sources[5]
 
 
 def _load_script_module(module_name: str, script_path: Path) -> ModuleType:
@@ -540,7 +547,7 @@ def test_run_pilot_dynamic_resume_equivalence(tmp_path: Path) -> None:
     )
     calib_path = calib_dir / "calibration_artifacts.pt"
 
-    # Continuous reference run (steps 1..6).
+    # Continuous reference run (steps 1..10).
     cont_out = tmp_path / "continuous_out"
     _run_cli(
         RUN_PILOT_SCRIPT,
@@ -631,7 +638,7 @@ def test_run_pilot_dynamic_resume_equivalence(tmp_path: Path) -> None:
     assert len(cont_records) == 5
     assert len(res_records) == 5
     assert [r["checkpoint"] for r in res_records] == EXPECTED_CHECKPOINTS
-    assert [r["step"] for r in res_records] == [0, 3, 3, 5, 6]
+    assert [r["step"] for r in res_records] == [0, 5, 5, 8, 10]
 
     with (res_run_dir / "metrics.csv").open("r", encoding="utf-8", newline="") as fh:
         csv_rows = list(csv.DictReader(fh))
@@ -748,7 +755,7 @@ def test_run_pilot_resume_from_pre_mut_runs_mutation_and_completes(tmp_path: Pat
     ]
     assert len(jsonl_records) == 5
     assert [r["checkpoint"] for r in jsonl_records] == EXPECTED_CHECKPOINTS
-    assert [r["step"] for r in jsonl_records] == [0, 3, 3, 5, 6]
+    assert [r["step"] for r in jsonl_records] == [0, 5, 5, 8, 10]
     assert jsonl_records[1]["extra"]["active_ranks"] == [4]
     assert jsonl_records[2]["extra"]["active_ranks"] == [8]
     assert jsonl_records[2]["extra"]["mutated_count"] > 0

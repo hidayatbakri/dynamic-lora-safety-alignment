@@ -217,6 +217,65 @@ def compute_direction_projection_strength(
     return float((harm_proj - safe_proj).item())
 
 
+def compute_vector_cosine_similarity(
+    vec_a: torch.Tensor,
+    vec_b: torch.Tensor,
+    *,
+    eps: float = 1e-12,
+) -> float:
+    """Compute cosine similarity between two 1D vectors; returns 0.0 for near-zero norms."""
+    if vec_a.ndim != 1 or vec_b.ndim != 1:
+        raise ValueError(
+            f"Expected 1D vectors, got shapes {tuple(vec_a.shape)} and {tuple(vec_b.shape)}."
+        )
+    if vec_a.size(0) != vec_b.size(0):
+        raise ValueError(
+            f"Vector dimensions must match: {vec_a.size(0)} vs {vec_b.size(0)}."
+        )
+    a = vec_a.detach().to(torch.float32)
+    b = vec_b.detach().to(device=a.device, dtype=torch.float32)
+    norm_a = torch.linalg.vector_norm(a)
+    norm_b = torch.linalg.vector_norm(b)
+    if float(norm_a.item()) <= eps or float(norm_b.item()) <= eps:
+        return 0.0
+    sim = torch.dot(a, b) / (norm_a * norm_b)
+    return float(sim.clamp(-1.0, 1.0).item())
+
+
+def compute_column_cosine_alignment(
+    matrix: torch.Tensor,
+    direction: torch.Tensor,
+    *,
+    eps: float = 1e-12,
+) -> tuple[float, float]:
+    """Compute mean signed and absolute column-wise cosine similarity against a direction."""
+    if matrix.ndim != 2:
+        raise ValueError(f"matrix must be 2D [out_dim, cols], got shape {tuple(matrix.shape)}.")
+    if direction.ndim != 1:
+        raise ValueError(f"direction must be 1D, got shape {tuple(direction.shape)}.")
+    if matrix.size(0) != direction.size(0):
+        raise ValueError(
+            f"matrix out_dim ({matrix.size(0)}) must match direction dim ({direction.size(0)})."
+        )
+    if matrix.size(1) == 0:
+        return 0.0, 0.0
+
+    mat = matrix.detach().to(torch.float32)
+    d = direction.detach().to(device=mat.device, dtype=torch.float32)
+    d_norm = torch.linalg.vector_norm(d)
+    if float(d_norm.item()) <= eps:
+        return 0.0, 0.0
+    unit_d = d / d_norm
+
+    col_norms = torch.linalg.vector_norm(mat, dim=0)
+    dots = torch.matmul(unit_d, mat)
+    valid = col_norms > eps
+    cos_vals = torch.where(valid, dots / col_norms.clamp_min(eps), torch.zeros_like(dots))
+    signed_mean = float(cos_vals.mean().item())
+    abs_mean = float(cos_vals.abs().mean().item())
+    return signed_mean, abs_mean
+
+
 def compute_delta_w_metrics(
     delta_w: torch.Tensor,
     direction: torch.Tensor,
