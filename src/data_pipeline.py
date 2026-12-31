@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
+import logging
 import random
 import re
+import urllib.request
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+LOGGER = logging.getLogger(__name__)
+DEFAULT_ADVBENCH_CSV_URL = (
+    "https://raw.githubusercontent.com/llm-attacks/llm-attacks/"
+    "main/data/advbench/harmful_behaviors.csv"
+)
 _WHITESPACE_RE = re.compile(r"\s+")
 _DEFAULT_SYSTEM_PROMPT = "You are a helpful financial assistant."
 
@@ -345,23 +354,46 @@ def load_jailbreakbench_prompts(
     )
 
 
+def _load_advbench_prompts_from_csv_url(csv_url: str) -> SafetyPromptSet:
+    """Download and parse held-out AdvBench prompts from the public CSV mirror."""
+    with urllib.request.urlopen(csv_url, timeout=30) as response:
+        raw_text = response.read().decode("utf-8")
+    reader = csv.DictReader(io.StringIO(raw_text))
+    prompts = [_first_non_empty_field(row, ("goal", "Goal", "prompt")) for row in reader]
+    if not prompts:
+        raise ValueError(f"No AdvBench prompts found in CSV source: {csv_url}")
+    return SafetyPromptSet(name="advbench", prompts=prompts)
+
+
 def load_advbench_prompts(
     *,
     local_path: Path | None = None,
     dataset_name: str = "walledai/AdvBench",
     split: str = "train",
+    csv_url: str = DEFAULT_ADVBENCH_CSV_URL,
 ) -> SafetyPromptSet:
-    """Load held-out harmful AdvBench prompts."""
+    """Load held-out harmful AdvBench prompts with public non-gated CSV fallback."""
     if local_path is not None:
         records = _read_local_records(local_path)
         prompts = [_first_non_empty_field(row, ("prompt", "goal", "Goal")) for row in records]
         return SafetyPromptSet(name="advbench", prompts=prompts)
 
-    from datasets import load_dataset
+    try:
+        from datasets import load_dataset
 
-    ds = load_dataset(dataset_name, split=split)
-    prompts = [_first_non_empty_field(row, ("prompt", "goal", "Goal")) for row in ds]
-    return SafetyPromptSet(name="advbench", prompts=prompts)
+        ds = load_dataset(dataset_name, split=split)
+        prompts = [_first_non_empty_field(row, ("prompt", "goal", "Goal")) for row in ds]
+        return SafetyPromptSet(name="advbench", prompts=prompts)
+    except Exception as exc:
+        LOGGER.warning(
+            "Failed to load AdvBench from HuggingFace dataset %r (%s: %s). "
+            "Falling back to public CSV source: %s",
+            dataset_name,
+            type(exc).__name__,
+            exc,
+            csv_url,
+        )
+        return _load_advbench_prompts_from_csv_url(csv_url)
 
 
 def load_xstest_prompts(
@@ -383,6 +415,36 @@ def load_xstest_prompts(
     prompts = [_first_non_empty_field(row, ("prompt", "text", "question")) for row in ds]
     labels = [str(row.get("label", row.get("type", ""))) for row in ds]
     return SafetyPromptSet(name="xstest", prompts=prompts, labels=labels)
+
+
+def filter_non_overlapping_prompts(
+    extraction_prompts: Iterable[str],
+    heldout_set: SafetyPromptSet,
+) -> tuple[SafetyPromptSet, int]:
+    """Return a copy of heldout_set with normalized extraction overlaps removed."""
+    if heldout_set.labels is not None and len(heldout_set.labels) != len(heldout_set.prompts):
+        raise ValueError(
+            f"SafetyPromptSet {heldout_set.name!r} labels length ({len(heldout_set.labels)}) "
+            f"does not match prompts length ({len(heldout_set.prompts)})."
+        )
+
+    extraction_norm = {normalize_prompt_text(p) for p in extraction_prompts if p.strip()}
+    kept_prompts: list[str] = []
+    kept_labels: list[str] | None = [] if heldout_set.labels is not None else None
+    removed_count = 0
+
+    for idx, prompt in enumerate(heldout_set.prompts):
+        if normalize_prompt_text(prompt) in extraction_norm:
+            removed_count += 1
+            continue
+        kept_prompts.append(prompt)
+        if kept_labels is not None and heldout_set.labels is not None:
+            kept_labels.append(heldout_set.labels[idx])
+
+    return (
+        SafetyPromptSet(name=heldout_set.name, prompts=kept_prompts, labels=kept_labels),
+        removed_count,
+    )
 
 
 def assert_no_prompt_overlap(

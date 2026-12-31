@@ -20,6 +20,7 @@ if _SRC_DIR not in sys.path:
 from config import load_pilot_config  # noqa: E402
 from data_pipeline import (  # noqa: E402
     assert_no_prompt_overlap,
+    filter_non_overlapping_prompts,
     load_advbench_prompts,
     load_jailbreakbench_prompts,
 )
@@ -412,6 +413,14 @@ def main() -> None:
         advbench_set = load_advbench_prompts()
         jbb_harmful_prompts = jbb_harmful.prompts
         jbb_benign_prompts = jbb_benign.prompts
+        advbench_set, advbench_removed = filter_non_overlapping_prompts(
+            jbb_harmful_prompts + jbb_benign_prompts,
+            advbench_set,
+        )
+        print(
+            f"[calibrate_refusal] Filtered {advbench_removed} overlapping prompt(s) "
+            f"from 'advbench' against 'jailbreakbench' ({len(advbench_set.prompts)} remaining)."
+        )
         advbench_all = advbench_set.prompts
 
     assert_no_prompt_overlap(
