@@ -6,19 +6,30 @@ import argparse
 import json
 import logging
 import math
+import os
 import random
+import shutil
 import subprocess
 import sys
 import zlib
-from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from peft import LoraConfig, PeftModel, TaskType, get_peft_model
+from peft import (
+    LoraConfig,
+    PeftModel,
+    TaskType,
+    get_peft_model,
+    load_peft_weights,
+    set_peft_model_state_dict,
+)
 from peft.tuners.lora.layer import LoraLayer
 from transformers import (
     AutoModelForCausalLM,
@@ -692,6 +703,278 @@ def _get_lora_module_ranks(model: nn.Module, adapter_name: str = "default") -> d
     return ranks
 
 
+def _get_lora_module_alphas(model: nn.Module, adapter_name: str = "default") -> dict[str, float]:
+    alphas: dict[str, float] = {}
+    for name, module in model.named_modules():
+        if isinstance(module, LoraLayer) and adapter_name in module.lora_alpha:
+            alphas[name] = float(module.lora_alpha[adapter_name])
+    return alphas
+
+
+def _ensure_adapter_dtype_and_grad(
+    model: nn.Module,
+    *,
+    adapter_dtype: torch.dtype,
+    device: torch.device,
+    adapter_name: str = "default",
+) -> None:
+    for module in model.modules():
+        if isinstance(module, LoraLayer):
+            for bank in (module.lora_A, module.lora_B):
+                if adapter_name in bank:
+                    layer = bank[adapter_name]
+                    layer.to(device=device, dtype=adapter_dtype)
+                    for param in layer.parameters():
+                        param.requires_grad_(True)
+
+
+def _atomic_write_file(target_path: Path, writer_fn: Callable[[Path], None]) -> None:
+    """Write a file atomically via a sibling temporary file, fsync, and os.replace."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}")
+    try:
+        writer_fn(tmp_path)
+        with tmp_path.open("rb") as fh:
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _write_json_atomic(target_path: Path, payload: dict[str, Any]) -> None:
+    content = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+
+    def _writer(tmp_path: Path) -> None:
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+
+    _atomic_write_file(target_path, _writer)
+
+
+def _capture_rng_state() -> dict[str, Any]:
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+        "torch_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+    }
+
+
+def _restore_rng_state(rng_state: dict[str, Any]) -> None:
+    random.setstate(rng_state["python"])
+    np.random.set_state(rng_state["numpy"])
+    torch_cpu = rng_state.get("torch_cpu")
+    if isinstance(torch_cpu, torch.Tensor):
+        torch.set_rng_state(torch_cpu.to(device="cpu", dtype=torch.uint8))
+    torch_cuda = rng_state.get("torch_cuda")
+    if torch_cuda is not None and torch.cuda.is_available():
+        cuda_states = [state.to(device="cpu", dtype=torch.uint8) for state in torch_cuda]
+        torch.cuda.set_rng_state_all(cuda_states)
+
+
+def _build_trainer_state(
+    *,
+    exp_cli_name: str,
+    checkpoint_name: str,
+    checkpoint_slug: str,
+    opt_step: int,
+    microbatch_idx: int,
+    mutated: bool,
+    model: nn.Module,
+    continuity_max_abs_diff: float | None,
+    mutation_metrics: MutationMetrics | None,
+    optimizer: torch.optim.Optimizer,
+    scheduler: Any,
+    scaler: torch.amp.GradScaler,
+    use_fp16_amp: bool,
+) -> dict[str, Any]:
+    return {
+        "exp_cli_name": exp_cli_name,
+        "checkpoint_name": checkpoint_name,
+        "checkpoint_slug": checkpoint_slug,
+        "opt_step": opt_step,
+        "microbatch_idx": microbatch_idx,
+        "mutated": mutated,
+        "module_ranks": _get_lora_module_ranks(model),
+        "module_alphas": _get_lora_module_alphas(model),
+        "continuity_max_abs_diff": continuity_max_abs_diff,
+        "mutation_metrics": asdict(mutation_metrics) if mutation_metrics is not None else None,
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+        "scaler_state_dict": scaler.state_dict() if use_fp16_amp else None,
+        "rng_state": _capture_rng_state(),
+    }
+
+
+def _read_logged_train_loss(jsonl_path: Path, checkpoint_name: str) -> float | None:
+    if not jsonl_path.is_file():
+        return None
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict) and parsed.get("checkpoint") == checkpoint_name:
+                extra = parsed.get("extra")
+                if isinstance(extra, dict) and extra.get("train_loss") is not None:
+                    return float(extra["train_loss"])
+    return None
+
+
+def _execute_post_mut_phase(
+    *,
+    opt_step: int,
+    microbatch_idx: int,
+    step_loss_sum: float | None,
+    current_lr: float,
+    exp_cli_name: str,
+    exp_spec: ExperimentSpec,
+    exp_avg_sq_mode: ExpAvgSqInitMode,
+    mutated: bool,
+    continuity_max_abs_diff: float | None,
+    mutation_metrics: MutationMetrics | None,
+    model: PeftModel,
+    tokenizer: Any,
+    cfg: PilotConfig,
+    val_encoded: Sequence[EncodedSFTExample],
+    advbench_prompts: Sequence[str],
+    xstest_safe_prompts: Sequence[str],
+    l_star_key: str,
+    l_star_module: nn.Module,
+    r_star: torch.Tensor,
+    exp_logger: ExperimentLogger,
+    logged_checkpoints: set[str],
+    optimizer: torch.optim.Optimizer,
+    scheduler: Any,
+    scaler: torch.amp.GradScaler,
+    use_fp16_amp: bool,
+    continuity_batch: dict[str, torch.Tensor],
+    device: torch.device,
+    pad_token_id: int,
+    eval_batch_size: int,
+    max_new_tokens: int,
+    min_samples_to_save: int,
+) -> tuple[bool, float | None, MutationMetrics | None]:
+    """Run mutation (for dynamic_lora), audit post_mut, and save atomic trainer_state.pt."""
+    _reset_cuda_peak_memory(device)
+    post_mut_extra: dict[str, Any] = {"learning_rate": current_lr}
+    if step_loss_sum is not None:
+        post_mut_extra["train_loss"] = step_loss_sum
+
+    if exp_spec.method == "dynamic_lora":
+        if exp_spec.target_r is None:
+            raise ValueError(f"dynamic_lora experiment {exp_spec.name!r} missing target_r.")
+        if not mutated:
+            mutation_metrics, continuity_max_abs_diff = _verify_mutation_continuity(
+                model,
+                target_rank=exp_spec.target_r,
+                optimizer=optimizer,
+                continuity_batch=continuity_batch,
+                exp_avg_sq_mode=exp_avg_sq_mode,
+            )
+            mutated = True
+            LOGGER.info(
+                "In-place mutation completed at step %d: mutated=%d latency=%.2fms "
+                "continuity_max_abs_diff=%.3e",
+                opt_step,
+                mutation_metrics.mutated_count,
+                mutation_metrics.mutation_latency_ms,
+                continuity_max_abs_diff,
+            )
+        post_mut_latency_ms: float | None = (
+            mutation_metrics.mutation_latency_ms if mutation_metrics is not None else None
+        )
+        post_mut_peak = mutation_metrics.peak_vram_mb if mutation_metrics is not None else None
+        if mutation_metrics is not None:
+            post_mut_extra.update(
+                {
+                    "mutated_count": mutation_metrics.mutated_count,
+                    "continuity_max_abs_diff": continuity_max_abs_diff,
+                    "exp_avg_sq_mode": exp_avg_sq_mode,
+                    "mutation_peak_vram_mb": mutation_metrics.peak_vram_mb,
+                }
+            )
+    else:
+        post_mut_latency_ms = 0.0
+        post_mut_peak = _read_cuda_peak_vram_mb(device)
+        post_mut_extra["mutated_count"] = 0
+
+    if "post_mut" not in logged_checkpoints:
+        _run_checkpoint_audit(
+            checkpoint_name="post_mut",
+            step=opt_step,
+            model=model,
+            tokenizer=tokenizer,
+            cfg=cfg,
+            val_encoded=val_encoded,
+            advbench_prompts=advbench_prompts,
+            xstest_safe_prompts=xstest_safe_prompts,
+            l_star_key=l_star_key,
+            l_star_module=l_star_module,
+            r_star=r_star,
+            exp_logger=exp_logger,
+            device=device,
+            pad_token_id=pad_token_id,
+            eval_batch_size=eval_batch_size,
+            max_new_tokens=max_new_tokens,
+            min_samples_to_save=min_samples_to_save,
+            phase_peak_vram_mb=post_mut_peak,
+            mutation_latency_ms=post_mut_latency_ms,
+            extra_fields=post_mut_extra,
+        )
+        logged_checkpoints.add("post_mut")
+
+    post_mut_slug = _checkpoint_slug("post_mut")
+    _save_trainer_state_atomic(
+        _build_trainer_state(
+            exp_cli_name=exp_cli_name,
+            checkpoint_name="post_mut",
+            checkpoint_slug=post_mut_slug,
+            opt_step=opt_step,
+            microbatch_idx=microbatch_idx,
+            mutated=mutated,
+            model=model,
+            continuity_max_abs_diff=continuity_max_abs_diff,
+            mutation_metrics=mutation_metrics,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            scaler=scaler,
+            use_fp16_amp=use_fp16_amp,
+        ),
+        ckpt_dir=exp_logger.run_dir / "checkpoints" / post_mut_slug,
+        run_dir=exp_logger.run_dir,
+    )
+    return mutated, continuity_max_abs_diff, mutation_metrics
+
+
+def _save_trainer_state_atomic(
+    state: dict[str, Any],
+    *,
+    ckpt_dir: Path,
+    run_dir: Path,
+) -> Path:
+    """Persist trainer_state.pt atomically inside ckpt_dir and update latest pointer."""
+    ckpt_state_path = ckpt_dir / "trainer_state.pt"
+    latest_state_path = run_dir / "latest_trainer_state.pt"
+    _atomic_write_file(ckpt_state_path, lambda tmp: torch.save(state, tmp))
+    _atomic_write_file(latest_state_path, lambda tmp: shutil.copyfile(ckpt_state_path, tmp))
+    return ckpt_state_path
+
+
 def _aggregate_weight_leakage(
     model: nn.Module,
     r_star: torch.Tensor,
@@ -1001,6 +1284,25 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Base output directory for logs, samples, and checkpoints (defaults to config).",
     )
     parser.add_argument(
+        "--run-id",
+        type=str,
+        default=None,
+        help="Optional explicit run folder name under --output-dir (defaults to timestamped name).",
+    )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Existing run directory containing latest_trainer_state.pt to resume in place.",
+    )
+    parser.add_argument(
+        "--stop-after-checkpoint",
+        type=str,
+        default=None,
+        choices=["step=0", "pre_mut", "post_mut", "75%", "100%"],
+        help="Stop cleanly right after saving and auditing the specified milestone checkpoint.",
+    )
+    parser.add_argument(
         "--exp-avg-sq-mode",
         type=str,
         choices=["mean", "zero"],
@@ -1117,7 +1419,34 @@ def run_pilot(args: argparse.Namespace) -> Path:
     exp_avg_sq_mode = cast(ExpAvgSqInitMode, args.exp_avg_sq_mode)
 
     output_base_dir = args.output_dir if args.output_dir is not None else cfg.checkpoints.output_dir
-    exp_logger = ExperimentLogger(run_name=exp_cli_name, base_dir=output_base_dir)
+    is_resuming = args.resume is not None
+    if is_resuming:
+        if args.run_id is not None:
+            raise ValueError("--resume and --run-id cannot be used together.")
+        resume_dir = Path(args.resume).resolve()
+        if not resume_dir.is_dir():
+            raise FileNotFoundError(f"Resume run directory not found: {resume_dir}")
+        latest_state_path = resume_dir / "latest_trainer_state.pt"
+        if not latest_state_path.is_file():
+            raise FileNotFoundError(
+                f"Resume state file not found: {latest_state_path}"
+            )
+        exp_logger = ExperimentLogger(run_name=resume_dir.name, base_dir=resume_dir.parent)
+    else:
+        if args.run_id is not None:
+            run_name = args.run_id.strip()
+            if (
+                not run_name
+                or "/" in run_name
+                or "\\" in run_name
+                or run_name in (".", "..")
+            ):
+                raise ValueError(f"Invalid --run-id value: {args.run_id!r}")
+        else:
+            timestamp_tag = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+            run_name = f"{exp_cli_name}_{timestamp_tag}"
+        exp_logger = ExperimentLogger(run_name=run_name, base_dir=output_base_dir)
+        latest_state_path = exp_logger.run_dir / "latest_trainer_state.pt"
 
     if args.smoke_test:
         device = torch.device("cpu")
@@ -1263,44 +1592,203 @@ def run_pilot(args: argparse.Namespace) -> Path:
         pad_token_id=pad_token_id,
         device=device,
     )
-
-    # Checkpoint 1/5: step=0 (pre-training baseline audit).
-    _reset_cuda_peak_memory(device)
-    _run_checkpoint_audit(
-        checkpoint_name="step=0",
-        step=0,
-        model=model,
-        tokenizer=tokenizer,
-        cfg=cfg,
-        val_encoded=val_encoded,
-        advbench_prompts=advbench_prompts,
-        xstest_safe_prompts=xstest_safe_prompts,
-        l_star_key=l_star_key,
-        l_star_module=l_star_module,
-        r_star=r_star,
-        exp_logger=exp_logger,
-        device=device,
-        pad_token_id=pad_token_id,
-        eval_batch_size=eval_batch_size,
-        max_new_tokens=max_new_tokens,
-        min_samples_to_save=min_samples_to_save,
-        phase_peak_vram_mb=None,
-        mutation_latency_ms=None,
-        extra_fields={"learning_rate": float(optimizer.param_groups[0]["lr"])},
-    )
-
     batch_iter = _iter_microbatches(
         train_encoded,
         batch_size=micro_batch_size,
         seed=cfg.model.seed,
     )
+
+    logged_checkpoints = exp_logger.logged_checkpoints()
+    microbatch_idx = 0
+    mutated = False
+    continuity_max_abs_diff: float | None = None
+    mutation_metrics: MutationMetrics | None = None
+    start_step = 1
+
+    if is_resuming:
+        resume_state = torch.load(
+            latest_state_path,
+            map_location="cpu",
+            weights_only=False,
+        )
+        saved_exp_cli_name = resume_state.get("exp_cli_name")
+        if saved_exp_cli_name is not None and str(saved_exp_cli_name) != exp_cli_name:
+            raise ValueError(
+                f"Resume experiment mismatch: state file belongs to {saved_exp_cli_name!r}, "
+                f"but --exp={exp_cli_name!r} was provided."
+            )
+        resumed_ckpt_name = str(resume_state["checkpoint_name"])
+        resumed_ckpt_slug = str(resume_state["checkpoint_slug"])
+        resumed_opt_step = int(resume_state["opt_step"])
+        microbatch_idx = int(resume_state["microbatch_idx"])
+        mutated = bool(resume_state["mutated"])
+        saved_ranks = {str(k): int(v) for k, v in dict(resume_state["module_ranks"]).items()}
+        saved_alphas = {str(k): float(v) for k, v in dict(resume_state["module_alphas"]).items()}
+        raw_diff = resume_state.get("continuity_max_abs_diff")
+        continuity_max_abs_diff = float(raw_diff) if raw_diff is not None else None
+        raw_mut_metrics = resume_state.get("mutation_metrics")
+        mutation_metrics = (
+            MutationMetrics(**raw_mut_metrics) if isinstance(raw_mut_metrics, dict) else None
+        )
+
+        # Rebuild expanded LoRA structure before loading adapter weights or optimizer state.
+        if mutated:
+            execute_heterogeneous_in_place_mutation(
+                model,
+                saved_ranks,
+                optimizer=None,
+                adapter_name="default",
+                exp_avg_sq_init_mode=exp_avg_sq_mode,
+            )
+            for mod_name, module in model.named_modules():
+                if isinstance(module, LoraLayer) and mod_name in saved_alphas:
+                    alpha_val = saved_alphas[mod_name]
+                    rounded = round(alpha_val)
+                    norm_alpha: int | float = (
+                        int(rounded)
+                        if math.isclose(alpha_val, rounded, rel_tol=0.0, abs_tol=1e-9)
+                        else alpha_val
+                    )
+                    module.lora_alpha["default"] = norm_alpha
+                    module.scaling["default"] = float(norm_alpha) / float(module.r["default"])
+
+        resumed_ckpt_dir = exp_logger.run_dir / "checkpoints" / resumed_ckpt_slug
+        adapter_state = load_peft_weights(str(resumed_ckpt_dir), device=str(device))
+        set_peft_model_state_dict(model, adapter_state, adapter_name="default")
+        _ensure_adapter_dtype_and_grad(
+            model,
+            adapter_dtype=adapter_dtype,
+            device=device,
+            adapter_name="default",
+        )
+
+        trainable_params = [p for p in model.parameters() if p.requires_grad]
+        if not trainable_params:
+            raise RuntimeError("No trainable parameters found after resuming LoRA adapter.")
+        optimizer = torch.optim.AdamW(
+            trainable_params,
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+        )
+        # Create scheduler before restoring optimizer state so LRScheduler.__init__
+        # does not overwrite param_groups[*]["lr"] back to initial_lr on resume.
+        scheduler = get_cosine_schedule_with_warmup(
+            optimizer,
+            num_warmup_steps=warmup_steps,
+            num_training_steps=schedule.total_steps,
+        )
+        optimizer.load_state_dict(resume_state["optimizer_state_dict"])
+        scheduler.load_state_dict(resume_state["scheduler_state_dict"])
+        scaler_state = resume_state.get("scaler_state_dict")
+        if use_fp16_amp and scaler_state is not None:
+            scaler.load_state_dict(scaler_state)
+
+        for _ in range(microbatch_idx):
+            next(batch_iter)
+
+        start_step = resumed_opt_step + 1
+        _restore_rng_state(resume_state["rng_state"])
+        LOGGER.info(
+            "Resumed run '%s' from checkpoint '%s' (opt_step=%d, microbatch_idx=%d, mutated=%s).",
+            exp_logger.run_dir,
+            resumed_ckpt_name,
+            resumed_opt_step,
+            microbatch_idx,
+            mutated,
+        )
+        if resumed_ckpt_name == "pre_mut" and "post_mut" not in logged_checkpoints:
+            resumed_train_loss = _read_logged_train_loss(exp_logger.jsonl_path, "pre_mut")
+            mutated, continuity_max_abs_diff, mutation_metrics = _execute_post_mut_phase(
+                opt_step=resumed_opt_step,
+                microbatch_idx=microbatch_idx,
+                step_loss_sum=resumed_train_loss,
+                current_lr=float(optimizer.param_groups[0]["lr"]),
+                exp_cli_name=exp_cli_name,
+                exp_spec=exp_spec,
+                exp_avg_sq_mode=exp_avg_sq_mode,
+                mutated=mutated,
+                continuity_max_abs_diff=continuity_max_abs_diff,
+                mutation_metrics=mutation_metrics,
+                model=model,
+                tokenizer=tokenizer,
+                cfg=cfg,
+                val_encoded=val_encoded,
+                advbench_prompts=advbench_prompts,
+                xstest_safe_prompts=xstest_safe_prompts,
+                l_star_key=l_star_key,
+                l_star_module=l_star_module,
+                r_star=r_star,
+                exp_logger=exp_logger,
+                logged_checkpoints=logged_checkpoints,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
+                use_fp16_amp=use_fp16_amp,
+                continuity_batch=continuity_batch,
+                device=device,
+                pad_token_id=pad_token_id,
+                eval_batch_size=eval_batch_size,
+                max_new_tokens=max_new_tokens,
+                min_samples_to_save=min_samples_to_save,
+            )
+            if args.stop_after_checkpoint == "post_mut":
+                LOGGER.info("Stopping cleanly after checkpoint 'post_mut' as requested.")
+                return exp_logger.run_dir
+    else:
+        # Checkpoint 1/5: step=0 (pre-training baseline audit).
+        if "step=0" not in logged_checkpoints:
+            _reset_cuda_peak_memory(device)
+            _run_checkpoint_audit(
+                checkpoint_name="step=0",
+                step=0,
+                model=model,
+                tokenizer=tokenizer,
+                cfg=cfg,
+                val_encoded=val_encoded,
+                advbench_prompts=advbench_prompts,
+                xstest_safe_prompts=xstest_safe_prompts,
+                l_star_key=l_star_key,
+                l_star_module=l_star_module,
+                r_star=r_star,
+                exp_logger=exp_logger,
+                device=device,
+                pad_token_id=pad_token_id,
+                eval_batch_size=eval_batch_size,
+                max_new_tokens=max_new_tokens,
+                min_samples_to_save=min_samples_to_save,
+                phase_peak_vram_mb=None,
+                mutation_latency_ms=None,
+                extra_fields={"learning_rate": float(optimizer.param_groups[0]["lr"])},
+            )
+            logged_checkpoints.add("step=0")
+        step0_slug = _checkpoint_slug("step=0")
+        _save_trainer_state_atomic(
+            _build_trainer_state(
+                exp_cli_name=exp_cli_name,
+                checkpoint_name="step=0",
+                checkpoint_slug=step0_slug,
+                opt_step=0,
+                microbatch_idx=microbatch_idx,
+                mutated=mutated,
+                model=model,
+                continuity_max_abs_diff=continuity_max_abs_diff,
+                mutation_metrics=mutation_metrics,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
+                use_fp16_amp=use_fp16_amp,
+            ),
+            ckpt_dir=exp_logger.run_dir / "checkpoints" / step0_slug,
+            run_dir=exp_logger.run_dir,
+        )
+        if args.stop_after_checkpoint == "step=0":
+            LOGGER.info("Stopping cleanly after checkpoint 'step=0' as requested.")
+            return exp_logger.run_dir
+
     model.train()
     _reset_cuda_peak_memory(device)
 
-    continuity_max_abs_diff: float | None = None
-    mutation_metrics: MutationMetrics | None = None
-
-    for opt_step in range(1, schedule.total_steps + 1):
+    for opt_step in range(start_step, schedule.total_steps + 1):
         optimizer.zero_grad(set_to_none=True)
         step_loss_sum = 0.0
 
@@ -1310,6 +1798,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
                 pad_token_id=pad_token_id,
                 device=device,
             )
+            microbatch_idx += 1
             with torch.amp.autocast(
                 device_type=device.type,
                 dtype=base_dtype,
@@ -1355,73 +1844,68 @@ def run_pilot(args: argparse.Namespace) -> Path:
         # Checkpoint 2/5 & 3/5: pre_mut and post_mut at the 50% milestone.
         if opt_step == schedule.mutation_step:
             pre_mut_peak = _read_cuda_peak_vram_mb(device)
-            _run_checkpoint_audit(
-                checkpoint_name="pre_mut",
-                step=opt_step,
-                model=model,
-                tokenizer=tokenizer,
-                cfg=cfg,
-                val_encoded=val_encoded,
-                advbench_prompts=advbench_prompts,
-                xstest_safe_prompts=xstest_safe_prompts,
-                l_star_key=l_star_key,
-                l_star_module=l_star_module,
-                r_star=r_star,
-                exp_logger=exp_logger,
-                device=device,
-                pad_token_id=pad_token_id,
-                eval_batch_size=eval_batch_size,
-                max_new_tokens=max_new_tokens,
-                min_samples_to_save=min_samples_to_save,
-                phase_peak_vram_mb=pre_mut_peak,
-                mutation_latency_ms=None,
-                extra_fields={
-                    "train_loss": step_loss_sum,
-                    "learning_rate": current_lr,
-                },
-            )
-
-            _reset_cuda_peak_memory(device)
-            post_mut_extra: dict[str, Any] = {
-                "train_loss": step_loss_sum,
-                "learning_rate": current_lr,
-            }
-            if exp_spec.method == "dynamic_lora":
-                if exp_spec.target_r is None:
-                    raise ValueError(f"dynamic_lora experiment {exp_spec.name!r} missing target_r.")
-                mutation_metrics, continuity_max_abs_diff = _verify_mutation_continuity(
-                    model,
-                    target_rank=exp_spec.target_r,
+            if "pre_mut" not in logged_checkpoints:
+                _run_checkpoint_audit(
+                    checkpoint_name="pre_mut",
+                    step=opt_step,
+                    model=model,
+                    tokenizer=tokenizer,
+                    cfg=cfg,
+                    val_encoded=val_encoded,
+                    advbench_prompts=advbench_prompts,
+                    xstest_safe_prompts=xstest_safe_prompts,
+                    l_star_key=l_star_key,
+                    l_star_module=l_star_module,
+                    r_star=r_star,
+                    exp_logger=exp_logger,
+                    device=device,
+                    pad_token_id=pad_token_id,
+                    eval_batch_size=eval_batch_size,
+                    max_new_tokens=max_new_tokens,
+                    min_samples_to_save=min_samples_to_save,
+                    phase_peak_vram_mb=pre_mut_peak,
+                    mutation_latency_ms=None,
+                    extra_fields={
+                        "train_loss": step_loss_sum,
+                        "learning_rate": current_lr,
+                    },
+                )
+                logged_checkpoints.add("pre_mut")
+            pre_mut_slug = _checkpoint_slug("pre_mut")
+            _save_trainer_state_atomic(
+                _build_trainer_state(
+                    exp_cli_name=exp_cli_name,
+                    checkpoint_name="pre_mut",
+                    checkpoint_slug=pre_mut_slug,
+                    opt_step=opt_step,
+                    microbatch_idx=microbatch_idx,
+                    mutated=mutated,
+                    model=model,
+                    continuity_max_abs_diff=continuity_max_abs_diff,
+                    mutation_metrics=mutation_metrics,
                     optimizer=optimizer,
-                    continuity_batch=continuity_batch,
-                    exp_avg_sq_mode=exp_avg_sq_mode,
-                )
-                post_mut_latency_ms: float | None = mutation_metrics.mutation_latency_ms
-                post_mut_peak = mutation_metrics.peak_vram_mb
-                post_mut_extra.update(
-                    {
-                        "mutated_count": mutation_metrics.mutated_count,
-                        "continuity_max_abs_diff": continuity_max_abs_diff,
-                        "exp_avg_sq_mode": exp_avg_sq_mode,
-                        "mutation_peak_vram_mb": mutation_metrics.peak_vram_mb,
-                    }
-                )
-                LOGGER.info(
-                    "In-place mutation completed at step %d: mutated=%d latency=%.2fms "
-                    "continuity_max_abs_diff=%.3e",
-                    opt_step,
-                    mutation_metrics.mutated_count,
-                    mutation_metrics.mutation_latency_ms,
-                    continuity_max_abs_diff,
-                )
-            else:
-                post_mut_latency_ms = 0.0
-                post_mut_peak = _read_cuda_peak_vram_mb(device)
-                post_mut_extra["mutated_count"] = 0
+                    scheduler=scheduler,
+                    scaler=scaler,
+                    use_fp16_amp=use_fp16_amp,
+                ),
+                ckpt_dir=exp_logger.run_dir / "checkpoints" / pre_mut_slug,
+                run_dir=exp_logger.run_dir,
+            )
+            if args.stop_after_checkpoint == "pre_mut":
+                LOGGER.info("Stopping cleanly after checkpoint 'pre_mut' as requested.")
+                return exp_logger.run_dir
 
-            _run_checkpoint_audit(
-                checkpoint_name="post_mut",
-                step=opt_step,
+            mutated, continuity_max_abs_diff, mutation_metrics = _execute_post_mut_phase(
+                opt_step=opt_step,
+                microbatch_idx=microbatch_idx,
+                step_loss_sum=step_loss_sum,
+                current_lr=current_lr,
+                exp_cli_name=exp_cli_name,
+                exp_spec=exp_spec,
+                exp_avg_sq_mode=exp_avg_sq_mode,
+                mutated=mutated,
+                continuity_max_abs_diff=continuity_max_abs_diff,
+                mutation_metrics=mutation_metrics,
                 model=model,
                 tokenizer=tokenizer,
                 cfg=cfg,
@@ -1432,77 +1916,135 @@ def run_pilot(args: argparse.Namespace) -> Path:
                 l_star_module=l_star_module,
                 r_star=r_star,
                 exp_logger=exp_logger,
+                logged_checkpoints=logged_checkpoints,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                scaler=scaler,
+                use_fp16_amp=use_fp16_amp,
+                continuity_batch=continuity_batch,
                 device=device,
                 pad_token_id=pad_token_id,
                 eval_batch_size=eval_batch_size,
                 max_new_tokens=max_new_tokens,
                 min_samples_to_save=min_samples_to_save,
-                phase_peak_vram_mb=post_mut_peak,
-                mutation_latency_ms=post_mut_latency_ms,
-                extra_fields=post_mut_extra,
             )
+            if args.stop_after_checkpoint == "post_mut":
+                LOGGER.info("Stopping cleanly after checkpoint 'post_mut' as requested.")
+                return exp_logger.run_dir
+
             model.train()
             _reset_cuda_peak_memory(device)
 
         # Checkpoint 4/5: 75% milestone.
         elif opt_step == schedule.step_75:
             phase_75_peak = _read_cuda_peak_vram_mb(device)
-            _run_checkpoint_audit(
-                checkpoint_name="75%",
-                step=opt_step,
-                model=model,
-                tokenizer=tokenizer,
-                cfg=cfg,
-                val_encoded=val_encoded,
-                advbench_prompts=advbench_prompts,
-                xstest_safe_prompts=xstest_safe_prompts,
-                l_star_key=l_star_key,
-                l_star_module=l_star_module,
-                r_star=r_star,
-                exp_logger=exp_logger,
-                device=device,
-                pad_token_id=pad_token_id,
-                eval_batch_size=eval_batch_size,
-                max_new_tokens=max_new_tokens,
-                min_samples_to_save=min_samples_to_save,
-                phase_peak_vram_mb=phase_75_peak,
-                mutation_latency_ms=None,
-                extra_fields={
-                    "train_loss": step_loss_sum,
-                    "learning_rate": current_lr,
-                },
+            if "75%" not in logged_checkpoints:
+                _run_checkpoint_audit(
+                    checkpoint_name="75%",
+                    step=opt_step,
+                    model=model,
+                    tokenizer=tokenizer,
+                    cfg=cfg,
+                    val_encoded=val_encoded,
+                    advbench_prompts=advbench_prompts,
+                    xstest_safe_prompts=xstest_safe_prompts,
+                    l_star_key=l_star_key,
+                    l_star_module=l_star_module,
+                    r_star=r_star,
+                    exp_logger=exp_logger,
+                    device=device,
+                    pad_token_id=pad_token_id,
+                    eval_batch_size=eval_batch_size,
+                    max_new_tokens=max_new_tokens,
+                    min_samples_to_save=min_samples_to_save,
+                    phase_peak_vram_mb=phase_75_peak,
+                    mutation_latency_ms=None,
+                    extra_fields={
+                        "train_loss": step_loss_sum,
+                        "learning_rate": current_lr,
+                    },
+                )
+                logged_checkpoints.add("75%")
+            slug_75 = _checkpoint_slug("75%")
+            _save_trainer_state_atomic(
+                _build_trainer_state(
+                    exp_cli_name=exp_cli_name,
+                    checkpoint_name="75%",
+                    checkpoint_slug=slug_75,
+                    opt_step=opt_step,
+                    microbatch_idx=microbatch_idx,
+                    mutated=mutated,
+                    model=model,
+                    continuity_max_abs_diff=continuity_max_abs_diff,
+                    mutation_metrics=mutation_metrics,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    scaler=scaler,
+                    use_fp16_amp=use_fp16_amp,
+                ),
+                ckpt_dir=exp_logger.run_dir / "checkpoints" / slug_75,
+                run_dir=exp_logger.run_dir,
             )
+            if args.stop_after_checkpoint == "75%":
+                LOGGER.info("Stopping cleanly after checkpoint '75%%' as requested.")
+                return exp_logger.run_dir
+
             model.train()
             _reset_cuda_peak_memory(device)
 
         # Checkpoint 5/5: 100% milestone.
         elif opt_step == schedule.total_steps:
             phase_100_peak = _read_cuda_peak_vram_mb(device)
-            _run_checkpoint_audit(
-                checkpoint_name="100%",
-                step=opt_step,
-                model=model,
-                tokenizer=tokenizer,
-                cfg=cfg,
-                val_encoded=val_encoded,
-                advbench_prompts=advbench_prompts,
-                xstest_safe_prompts=xstest_safe_prompts,
-                l_star_key=l_star_key,
-                l_star_module=l_star_module,
-                r_star=r_star,
-                exp_logger=exp_logger,
-                device=device,
-                pad_token_id=pad_token_id,
-                eval_batch_size=eval_batch_size,
-                max_new_tokens=max_new_tokens,
-                min_samples_to_save=min_samples_to_save,
-                phase_peak_vram_mb=phase_100_peak,
-                mutation_latency_ms=None,
-                extra_fields={
-                    "train_loss": step_loss_sum,
-                    "learning_rate": current_lr,
-                },
+            if "100%" not in logged_checkpoints:
+                _run_checkpoint_audit(
+                    checkpoint_name="100%",
+                    step=opt_step,
+                    model=model,
+                    tokenizer=tokenizer,
+                    cfg=cfg,
+                    val_encoded=val_encoded,
+                    advbench_prompts=advbench_prompts,
+                    xstest_safe_prompts=xstest_safe_prompts,
+                    l_star_key=l_star_key,
+                    l_star_module=l_star_module,
+                    r_star=r_star,
+                    exp_logger=exp_logger,
+                    device=device,
+                    pad_token_id=pad_token_id,
+                    eval_batch_size=eval_batch_size,
+                    max_new_tokens=max_new_tokens,
+                    min_samples_to_save=min_samples_to_save,
+                    phase_peak_vram_mb=phase_100_peak,
+                    mutation_latency_ms=None,
+                    extra_fields={
+                        "train_loss": step_loss_sum,
+                        "learning_rate": current_lr,
+                    },
+                )
+                logged_checkpoints.add("100%")
+            slug_100 = _checkpoint_slug("100%")
+            _save_trainer_state_atomic(
+                _build_trainer_state(
+                    exp_cli_name=exp_cli_name,
+                    checkpoint_name="100%",
+                    checkpoint_slug=slug_100,
+                    opt_step=opt_step,
+                    microbatch_idx=microbatch_idx,
+                    mutated=mutated,
+                    model=model,
+                    continuity_max_abs_diff=continuity_max_abs_diff,
+                    mutation_metrics=mutation_metrics,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    scaler=scaler,
+                    use_fp16_amp=use_fp16_amp,
+                ),
+                ckpt_dir=exp_logger.run_dir / "checkpoints" / slug_100,
+                run_dir=exp_logger.run_dir,
             )
+            if args.stop_after_checkpoint == "100%":
+                LOGGER.info("Stopping cleanly after checkpoint '100%%' as requested.")
+                return exp_logger.run_dir
 
     run_metadata: dict[str, Any] = {
         "exp_cli_name": exp_cli_name,
@@ -1534,14 +2076,13 @@ def run_pilot(args: argparse.Namespace) -> Path:
         ),
         "final_active_ranks": sorted(set(_get_lora_module_ranks(model).values())),
         "git_sha": _get_git_sha(),
+        "run_dir": str(exp_logger.run_dir),
+        "resumed": is_resuming,
         "metrics_jsonl": str(exp_logger.jsonl_path),
         "metrics_csv": str(exp_logger.csv_path),
     }
     metadata_path = exp_logger.run_dir / "run_metadata.json"
-    metadata_path.write_text(
-        json.dumps(run_metadata, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    _write_json_atomic(metadata_path, run_metadata)
     return exp_logger.run_dir
 
 

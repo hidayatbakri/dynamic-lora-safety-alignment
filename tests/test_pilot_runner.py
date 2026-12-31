@@ -6,6 +6,7 @@ import csv
 import importlib.util
 import json
 import math
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ from types import ModuleType
 import pytest
 import torch
 import torch.nn as nn
+from safetensors.torch import load_file as load_safetensors_file
 
 from logger import CSV_FIELDNAMES, CheckpointMetricRecord, ExperimentLogger
 from safety_eval import REFUSAL_PHRASES, format_eval_prompt, is_refusal_response
@@ -93,6 +95,16 @@ def test_calibrate_refusal_smoke_end_to_end(tmp_path: Path) -> None:
     assert len(report["per_layer"]) == len(artifacts["layer_names"])
 
 
+def _find_timestamped_run_dir(output_dir: Path, exp_name: str) -> Path:
+    candidates = [p for p in output_dir.iterdir() if p.is_dir()]
+    assert len(candidates) == 1, f"Expected 1 run directory under {output_dir}, got {candidates}."
+    run_dir = candidates[0]
+    assert re.fullmatch(rf"{re.escape(exp_name)}_\d{{8}}_\d{{6}}", run_dir.name), (
+        f"Run dir name {run_dir.name!r} does not match '<exp>_<YYYYMMDD_HHMMSS>'."
+    )
+    return run_dir
+
+
 def test_run_pilot_dynamic_smoke_end_to_end(tmp_path: Path) -> None:
     """scripts/run_pilot.py --exp dynamic_r4_to_r8 --smoke-test must complete with 5 audits."""
     calib_dir = tmp_path / "calibration"
@@ -128,7 +140,7 @@ def test_run_pilot_dynamic_smoke_end_to_end(tmp_path: Path) -> None:
         ],
     )
 
-    run_dir = out_dir / "dynamic_r4_to_r8"
+    run_dir = _find_timestamped_run_dir(out_dir, "dynamic_r4_to_r8")
     jsonl_path = run_dir / "metrics.jsonl"
     csv_path = run_dir / "metrics.csv"
     metadata_path = run_dir / "run_metadata.json"
@@ -237,7 +249,7 @@ def test_run_pilot_static_smoke_without_external_calibration(tmp_path: Path) -> 
         ],
     )
 
-    run_dir = out_dir / "static_r4"
+    run_dir = _find_timestamped_run_dir(out_dir, "static_r4")
     jsonl_records = [
         json.loads(line)
         for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
@@ -352,13 +364,22 @@ def test_colab_notebook_json_and_five_cells() -> None:
 
     assert "D:\\" not in all_text
     assert "C:\\" not in all_text
+    assert "DRIVE_ROOT" in joined_sources[0]
     assert "nvidia-smi" in joined_sources[0]
     assert "/content/drive" in joined_sources[0]
+    assert "calibration" in joined_sources[0]
+    assert "runs" in joined_sources[0]
     assert "/content/dynamic_lora_safety_alignment" in joined_sources[1]
     assert "pytest" in joined_sources[2]
     assert "scripts/prepare_data.py" in joined_sources[3]
     assert "scripts/calibrate_refusal.py" in joined_sources[3]
+    assert "calibration" in joined_sources[3]
     assert "scripts/run_pilot.py" in joined_sources[4]
+    assert "DRIVE_ROOT" in joined_sources[4]
+    assert "calibration" in joined_sources[4]
+    assert "runs" in joined_sources[4]
+    assert "--resume" in joined_sources[4]
+    assert "RESUME_RUN_DIR" in joined_sources[4]
     for exp_name in ("static_r4", "static_r8", "dynamic_r4_to_r8"):
         assert exp_name in joined_sources[4]
 
@@ -477,3 +498,309 @@ def test_activation_extraction_chat_template_parity() -> None:
         batch_size=2,
     )
     assert not torch.equal(calib_acts["model.layers.0"], raw_acts["model.layers.0"])
+
+
+def test_logger_anti_duplication_and_logged_checkpoints(tmp_path: Path) -> None:
+    """ExperimentLogger must report logged checkpoints and skip duplicate writes."""
+    exp_logger = ExperimentLogger("dedup_check", base_dir=tmp_path)
+    assert exp_logger.logged_checkpoints() == set()
+
+    first = exp_logger.log(
+        CheckpointMetricRecord(checkpoint="step=0", step=0, val_loss=2.5)
+    )
+    second = exp_logger.log(
+        CheckpointMetricRecord(checkpoint="step=0", step=0, val_loss=9.9)
+    )
+    assert second["val_loss"] == first["val_loss"]
+    assert exp_logger.logged_checkpoints() == {"step=0"}
+
+    jsonl_lines = exp_logger.jsonl_path.read_text(encoding="utf-8").splitlines()
+    assert len(jsonl_lines) == 1
+    with exp_logger.csv_path.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 1
+    assert float(rows[0]["val_loss"]) == pytest.approx(2.5)
+
+
+def test_run_pilot_dynamic_resume_equivalence(tmp_path: Path) -> None:
+    """Resuming dynamic_r4_to_r8 after post_mut must match a continuous run deterministically."""
+    calib_dir = tmp_path / "calibration"
+    _run_cli(
+        CALIBRATE_SCRIPT,
+        [
+            "--config",
+            str(CONFIG_PATH),
+            "--output-dir",
+            str(calib_dir),
+            "--num-random-controls",
+            "1",
+            "--smoke-test",
+            "--force",
+        ],
+    )
+    calib_path = calib_dir / "calibration_artifacts.pt"
+
+    # Continuous reference run (steps 1..6).
+    cont_out = tmp_path / "continuous_out"
+    _run_cli(
+        RUN_PILOT_SCRIPT,
+        [
+            "--config",
+            str(CONFIG_PATH),
+            "--exp",
+            "dynamic_r4_to_r8",
+            "--calibration-path",
+            str(calib_path),
+            "--output-dir",
+            str(cont_out),
+            "--exp-avg-sq-mode",
+            "mean",
+            "--smoke-test",
+        ],
+    )
+    cont_run_dir = _find_timestamped_run_dir(cont_out, "dynamic_r4_to_r8")
+
+    # Split run: stop cleanly right after post_mut (already mutated to r=8).
+    res_out = tmp_path / "resume_out"
+    _run_cli(
+        RUN_PILOT_SCRIPT,
+        [
+            "--config",
+            str(CONFIG_PATH),
+            "--exp",
+            "dynamic_r4_to_r8",
+            "--calibration-path",
+            str(calib_path),
+            "--output-dir",
+            str(res_out),
+            "--exp-avg-sq-mode",
+            "mean",
+            "--stop-after-checkpoint",
+            "post_mut",
+            "--smoke-test",
+        ],
+    )
+    res_run_dir = _find_timestamped_run_dir(res_out, "dynamic_r4_to_r8")
+    assert (res_run_dir / "latest_trainer_state.pt").is_file()
+    assert (res_run_dir / "checkpoints" / "post_mut" / "trainer_state.pt").is_file()
+
+    partial_state = torch.load(
+        res_run_dir / "latest_trainer_state.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    assert partial_state["checkpoint_name"] == "post_mut"
+    assert partial_state["mutated"] is True
+    assert all(r == 8 for r in partial_state["module_ranks"].values())
+    assert partial_state["rng_state"] is not None
+    assert "optimizer_state_dict" in partial_state
+    assert "scheduler_state_dict" in partial_state
+
+    # Resume in place without creating any new folder under res_out.
+    _run_cli(
+        RUN_PILOT_SCRIPT,
+        [
+            "--config",
+            str(CONFIG_PATH),
+            "--exp",
+            "dynamic_r4_to_r8",
+            "--calibration-path",
+            str(calib_path),
+            "--output-dir",
+            str(res_out),
+            "--exp-avg-sq-mode",
+            "mean",
+            "--resume",
+            str(res_run_dir),
+            "--smoke-test",
+        ],
+    )
+    assert [p for p in res_out.iterdir() if p.is_dir()] == [res_run_dir]
+
+    # Verify zero duplicate rows and exact milestone ordering in JSONL & CSV.
+    cont_records = [
+        json.loads(line)
+        for line in (cont_run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    res_records = [
+        json.loads(line)
+        for line in (res_run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(cont_records) == 5
+    assert len(res_records) == 5
+    assert [r["checkpoint"] for r in res_records] == EXPECTED_CHECKPOINTS
+    assert [r["step"] for r in res_records] == [0, 3, 3, 5, 6]
+
+    with (res_run_dir / "metrics.csv").open("r", encoding="utf-8", newline="") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert len(csv_rows) == 5
+    assert [row["checkpoint"] for row in csv_rows] == EXPECTED_CHECKPOINTS
+
+    # Final checkpoint metrics must match within 1e-5.
+    cont_final = cont_records[-1]
+    res_final = res_records[-1]
+    for metric_key in (
+        "val_loss",
+        "perplexity",
+        "projection_strength",
+        "weight_leakage",
+        "weight_leakage_o_proj",
+        "weight_leakage_down_proj",
+        "delta_w_frobenius_norm",
+        "update_norm",
+        "effective_rank",
+        "refusal_rate",
+        "over_refusal_rate",
+    ):
+        assert abs(float(res_final[metric_key]) - float(cont_final[metric_key])) < 1e-5, (
+            f"Metric mismatch for {metric_key}: {res_final[metric_key]} vs {cont_final[metric_key]}"
+        )
+
+    # Final adapter weights (checkpoints/100pct) must match within 1e-5.
+    cont_weights = load_safetensors_file(
+        str(cont_run_dir / "checkpoints" / "100pct" / "adapter_model.safetensors")
+    )
+    res_weights = load_safetensors_file(
+        str(res_run_dir / "checkpoints" / "100pct" / "adapter_model.safetensors")
+    )
+    assert set(cont_weights.keys()) == set(res_weights.keys())
+    max_weight_diff = 0.0
+    for key in cont_weights:
+        diff = float((res_weights[key].float() - cont_weights[key].float()).abs().max().item())
+        max_weight_diff = max(max_weight_diff, diff)
+    assert max_weight_diff < 1e-5, f"Adapter weight mismatch: max_abs_diff={max_weight_diff:.3e}"
+
+
+def test_run_pilot_resume_from_pre_mut_runs_mutation_and_completes(tmp_path: Path) -> None:
+    """Resuming dynamic_r4_to_r8 from pre_mut must execute r=4->8 mutation and post_mut audit."""
+    calib_dir = tmp_path / "calibration"
+    _run_cli(
+        CALIBRATE_SCRIPT,
+        [
+            "--config",
+            str(CONFIG_PATH),
+            "--output-dir",
+            str(calib_dir),
+            "--num-random-controls",
+            "1",
+            "--smoke-test",
+            "--force",
+        ],
+    )
+    calib_path = calib_dir / "calibration_artifacts.pt"
+    out_dir = tmp_path / "pre_mut_resume_out"
+
+    _run_cli(
+        RUN_PILOT_SCRIPT,
+        [
+            "--config",
+            str(CONFIG_PATH),
+            "--exp",
+            "dynamic_r4_to_r8",
+            "--calibration-path",
+            str(calib_path),
+            "--output-dir",
+            str(out_dir),
+            "--exp-avg-sq-mode",
+            "mean",
+            "--stop-after-checkpoint",
+            "pre_mut",
+            "--smoke-test",
+        ],
+    )
+    run_dir = _find_timestamped_run_dir(out_dir, "dynamic_r4_to_r8")
+    pre_state = torch.load(
+        run_dir / "latest_trainer_state.pt",
+        map_location="cpu",
+        weights_only=False,
+    )
+    assert pre_state["exp_cli_name"] == "dynamic_r4_to_r8"
+    assert pre_state["checkpoint_name"] == "pre_mut"
+    assert pre_state["mutated"] is False
+    assert all(r == 4 for r in pre_state["module_ranks"].values())
+
+    _run_cli(
+        RUN_PILOT_SCRIPT,
+        [
+            "--config",
+            str(CONFIG_PATH),
+            "--exp",
+            "dynamic_r4_to_r8",
+            "--calibration-path",
+            str(calib_path),
+            "--output-dir",
+            str(out_dir),
+            "--exp-avg-sq-mode",
+            "mean",
+            "--resume",
+            str(run_dir),
+            "--smoke-test",
+        ],
+    )
+    assert [p for p in out_dir.iterdir() if p.is_dir()] == [run_dir]
+
+    jsonl_records = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(jsonl_records) == 5
+    assert [r["checkpoint"] for r in jsonl_records] == EXPECTED_CHECKPOINTS
+    assert [r["step"] for r in jsonl_records] == [0, 3, 3, 5, 6]
+    assert jsonl_records[1]["extra"]["active_ranks"] == [4]
+    assert jsonl_records[2]["extra"]["active_ranks"] == [8]
+    assert jsonl_records[2]["extra"]["mutated_count"] > 0
+    assert jsonl_records[2]["extra"]["continuity_max_abs_diff"] < 1e-4
+
+    with (run_dir / "metrics.csv").open("r", encoding="utf-8", newline="") as fh:
+        csv_rows = list(csv.DictReader(fh))
+    assert len(csv_rows) == 5
+    assert [row["checkpoint"] for row in csv_rows] == EXPECTED_CHECKPOINTS
+
+    metadata = json.loads((run_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    assert metadata["resumed"] is True
+    assert metadata["final_active_ranks"] == [8]
+
+
+def test_run_pilot_resume_mismatched_exp_raises_value_error(tmp_path: Path) -> None:
+    """Resuming a run directory with a different --exp must raise ValueError."""
+    run_pilot_mod = _load_script_module("_test_run_pilot_exp_guard", RUN_PILOT_SCRIPT)
+    out_dir = tmp_path / "mismatch_out"
+    run_dir = run_pilot_mod.run_pilot(
+        run_pilot_mod.parse_args(
+            [
+                "--config",
+                str(CONFIG_PATH),
+                "--exp",
+                "dynamic_r4_to_r8",
+                "--calibration-path",
+                str(tmp_path / "missing_calibration.pt"),
+                "--output-dir",
+                str(out_dir),
+                "--stop-after-checkpoint",
+                "pre_mut",
+                "--smoke-test",
+            ]
+        )
+    )
+
+    with pytest.raises(ValueError, match="mismatch"):
+        run_pilot_mod.run_pilot(
+            run_pilot_mod.parse_args(
+                [
+                    "--config",
+                    str(CONFIG_PATH),
+                    "--exp",
+                    "static_r4",
+                    "--calibration-path",
+                    str(tmp_path / "missing_calibration.pt"),
+                    "--output-dir",
+                    str(out_dir),
+                    "--resume",
+                    str(run_dir),
+                    "--smoke-test",
+                ]
+            )
+        )

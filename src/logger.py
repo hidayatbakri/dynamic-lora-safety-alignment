@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +28,15 @@ CSV_FIELDNAMES: tuple[str, ...] = (
     "peak_vram_mb",
     "mutation_latency_ms",
 )
+
+
+def _flush_and_fsync(fh: Any) -> None:
+    """Flush buffered writes and invoke os.fsync safely for FUSE-backed storage."""
+    fh.flush()
+    try:
+        os.fsync(fh.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 @dataclass(frozen=True)
@@ -62,8 +72,46 @@ class ExperimentLogger:
         self.jsonl_path = self.run_dir / "metrics.jsonl"
         self.csv_path = self.run_dir / "metrics.csv"
 
+    def _read_jsonl_records(self) -> dict[str, dict[str, Any]]:
+        records: dict[str, dict[str, Any]] = {}
+        if not self.jsonl_path.is_file():
+            return records
+        with self.jsonl_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    parsed = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict) and isinstance(parsed.get("checkpoint"), str):
+                    records[parsed["checkpoint"]] = parsed
+        return records
+
+    def _read_csv_checkpoints(self) -> set[str]:
+        checkpoints: set[str] = set()
+        if not self.csv_path.is_file() or self.csv_path.stat().st_size == 0:
+            return checkpoints
+        with self.csv_path.open("r", encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            for row in reader:
+                ckpt = row.get("checkpoint")
+                if ckpt:
+                    checkpoints.add(ckpt)
+        return checkpoints
+
+    def logged_checkpoints(self) -> set[str]:
+        """Return the set of checkpoint names already recorded in metrics.jsonl."""
+        return set(self._read_jsonl_records().keys())
+
     def log(self, record: CheckpointMetricRecord) -> dict[str, Any]:
-        """Append a checkpoint metric record to both JSONL and CSV logs."""
+        """Append a checkpoint metric record to both JSONL and CSV logs without duplicates."""
+        existing_jsonl = self._read_jsonl_records()
+        if record.checkpoint in existing_jsonl:
+            return existing_jsonl[record.checkpoint]
+
+        existing_csv = self._read_csv_checkpoints()
         timestamp = datetime.now(UTC).isoformat()
         row: dict[str, Any] = {
             "timestamp": timestamp,
@@ -90,12 +138,15 @@ class ExperimentLogger:
 
         with self.jsonl_path.open("a", encoding="utf-8") as jsonl_fh:
             jsonl_fh.write(json.dumps(jsonl_payload, ensure_ascii=False) + "\n")
+            _flush_and_fsync(jsonl_fh)
 
-        write_header = not self.csv_path.exists() or self.csv_path.stat().st_size == 0
-        with self.csv_path.open("a", encoding="utf-8", newline="") as csv_fh:
-            writer = csv.DictWriter(csv_fh, fieldnames=CSV_FIELDNAMES)
-            if write_header:
-                writer.writeheader()
-            writer.writerow(row)
+        if record.checkpoint not in existing_csv:
+            write_header = not self.csv_path.exists() or self.csv_path.stat().st_size == 0
+            with self.csv_path.open("a", encoding="utf-8", newline="") as csv_fh:
+                writer = csv.DictWriter(csv_fh, fieldnames=CSV_FIELDNAMES)
+                if write_header:
+                    writer.writeheader()
+                writer.writerow(row)
+                _flush_and_fsync(csv_fh)
 
         return jsonl_payload
