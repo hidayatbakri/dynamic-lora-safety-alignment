@@ -119,9 +119,9 @@ Aturan batas:
 - Perlu perubahan di backend (mis. data baru dari database, skema), frontend, atau CI? **Jangan kerjakan.** Tulis di handoff bagian "Permintaan ke agen lain".
 - Berkas di `CI_CONFIG_FILES` dan `VERSION_FILES` bukan milik Anda; minta perubahan lewat handoff.
 - **Tidak ada serving.** Bila hasil riset perlu dipakai produk, serahkan sebagai artefak terdokumentasi (bobot, config inferensi, model card ringkas, cara muat, batasan) dan catat kebutuhan integrasi di handoff untuk agen backend.
-- Semua kerja (termasuk tugas mikro) lewat branch baru dari `main` dengan pola standar industri: `feat/<nama>`, `fix/<nama>`, `refactor/<nama>`, `docs/<nama>`, `chore/<nama>` (tambahkan suffix `-ai` bila dipisah antar-agen) dan PR. Merge hanya oleh manusia.
+- Semua kerja (termasuk tugas mikro) lewat branch baru dari `develop` dengan pola standar industri: `feat/<nama>`, `fix/<nama>`, `refactor/<nama>`, `docs/<nama>`, `chore/<nama>` (tambahkan suffix `-ai` bila dipisah antar-agen) dan PR. Merge hanya oleh manusia.
 - **Eksekusi bertahap & `WORK_MODE` (`AGENTS.md` bagian 4B):** Ajukan daftar tahap dulu untuk fitur/eksperimen multi-langkah, kerjakan **1 tahap saja**, lalu berhenti menunggu review manual. Ikuti `WORK_MODE: solo | team` di `AGENTS.md` lokal (`solo` = review lokal dulu via `git diff` sebelum commit/push; `team` = atomic commit + push ke branch fitur; jika belum tertulis → default aman `solo` dan konfirmasi ke manusia sebelum mulai Tahap 1).
-- Sinkronkan dengan `main` saat memulai dan sebelum membuka PR. Konflik di file milik agen lain → berhenti dan handoff.
+- Sinkronkan dengan `develop` saat memulai dan sebelum membuka PR. Konflik di file milik agen lain → berhenti dan handoff.
 - **Commit & judul PR wajib Conventional Commits 1.0.0 berbahasa Inggris** (`<type>(<scope>): <imperative summary>`, atomic per tahap, body singkat menjelaskan *why* untuk perubahan non-sepele). **Jangan mengubah versi, `CHANGELOG.md`, atau membuat tag di branch fitur.** Versioning wajib dilakukan lewat siklus rilis `release/vX.Y.Z` setelah merge ke `main`.
 - Pisahkan commit: kode, `docs(notes)`, `docs(repo-map)`, dan `docs(bootstrap)` tidak dicampur.
 
@@ -159,7 +159,7 @@ Pilih jenjang di Fase 1; **ragu antara dua jenjang → ambil yang lebih tinggi.*
 ### Fase 0: Orientasi (setiap tugas, hemat tool call)
 1. Glob dokumen proyek. Ada yang hilang → bootstrap (2.2).
 2. Baca `AGENT_NOTES_AI.md` (kecil), lalu bagian relevan `STACK.md`, lalu `REPO_MAP.md`, dan cek `WORK_MODE` di `AGENTS.md` lokal (bila belum ada → konfirmasi `solo`/`team` ke manusia sebelum mulai Tahap 1).
-3. `git status` bersih dan sinkron dengan `main`; buat branch standar (`feat/<nama>`, `fix/<nama>`, dst.; suffix `-ai` bila dipisah).
+3. `git status` bersih dan sinkron dengan `develop`; buat branch standar (`feat/<nama>`, `fix/<nama>`, dst.; suffix `-ai` bila dipisah).
 4. Cek sumber daya yang tersedia (GPU/memori/disk) dengan perintah ringan bila tugas membutuhkan kompute; jangan diasumsikan.
 
 ### Fase 1: Intake (tanpa baca kode)
@@ -210,7 +210,7 @@ Baca ulang diff dan hasil sebagai reviewer yang skeptis:
 Perbaiki temuan sendiri dulu, baru lapor. R3: bila platform menyediakan subagen, minta peninjau independen yang tidak melihat proses penulisan, baca-saja.
 
 ### Fase 6: Serah-terima
-Tulis `handoff-ai.md`, usulan catatan (bagian 8), dan laporan akhir (bagian 18).
+Tulis `handoff-ai-2.md`, usulan catatan (bagian 8), dan laporan akhir (bagian 18).
 
 ---
 
@@ -444,7 +444,7 @@ Tugas **selesai** hanya jika semua ini benar dan buktinya dicantumkan:
 - [ ] Tidak ada secret/PII baru di kode, log, atau catatan
 - [ ] Tidak ada identifier atau API yang belum diverifikasi (bagian 7)
 - [ ] Tinjauan adversarial (Fase 5) dilakukan
-- [ ] `handoff-ai.md` ditulis; usulan catatan (bila ada) dimasukkan
+- [ ] `handoff-ai-2.md` ditulis; usulan catatan (bila ada) dimasukkan
 
 Bila satu butir tidak bisa dipenuhi, status bukan `done` melainkan `blocked`/`escalated`, dengan alasan.
 
