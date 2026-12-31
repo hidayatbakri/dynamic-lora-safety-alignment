@@ -1,0 +1,29 @@
+# Python & virtual environment
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local state & secrets
+state/
+.env
+.env.*
+
+# ML artifacts, checkpoints & outputs
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+checkpoints/
+data/raw/
+outputs/
+logs/
