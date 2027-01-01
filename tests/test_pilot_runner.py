@@ -417,6 +417,8 @@ def test_colab_notebook_json_and_six_cells() -> None:
     assert "scripts/plot_results.py" in joined_sources[8]
     assert "stats_full" in joined_sources[8]
     assert "summary_stats.md" in joined_sources[8]
+    assert "MODEL_FILTER" in joined_sources[8]
+    assert "runs_full_worker2" in joined_sources[8]
 
 
 def _load_script_module(module_name: str, script_path: Path) -> ModuleType:
