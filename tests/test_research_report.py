@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import csv
 import importlib.util
 import json
@@ -17,6 +18,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPORT_SCRIPT = REPO_ROOT / "scripts" / "build_research_report.py"
+ANALYSIS_NOTEBOOK = REPO_ROOT / "notebooks" / "analyze_full_research.ipynb"
 
 EXPECTED_MODELS = ("qwen15b", "gemma2b")
 EXPECTED_EXPS = (
@@ -600,3 +602,163 @@ def test_single_model_fig6_renders_gracefully(tmp_path: Path) -> None:
     )
     assert outputs["fig6_png"].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert outputs["fig6_pdf"].read_bytes().startswith(b"%PDF")
+
+
+def test_analyze_full_research_notebook_valid_and_complete() -> None:
+    """Analysis Colab notebook must be valid nbformat 4.5 JSON with 8 AST-valid CLI cells."""
+    raw = ANALYSIS_NOTEBOOK.read_text(encoding="utf-8")
+    nb = json.loads(raw)
+
+    assert nb["nbformat"] == 4
+    assert nb["nbformat_minor"] == 5
+    cells = nb["cells"]
+    assert isinstance(cells, list)
+
+    code_cells = [c for c in cells if c.get("cell_type") == "code"]
+    assert len(code_cells) >= 8
+
+    expected_ids = (
+        "cell-1-mount-drive-setup",
+        "cell-2-clone-and-install",
+        "cell-3-inventory-and-continuity-audit",
+        "cell-4-rank-spectrum-audit",
+        "cell-5-rescore-and-hf-judge",
+        "cell-6-posthoc-heldout-gpu",
+        "cell-7-aggregate-stats-and-plots",
+        "cell-8-final-research-report-bundle",
+    )
+    actual_ids = [c.get("id") for c in code_cells[:8]]
+    assert actual_ids == list(expected_ids)
+
+    cell_sources: dict[str, str] = {}
+    for cell in code_cells:
+        cid = str(cell.get("id", "<unnamed>"))
+        src = "".join(cell.get("source", []))
+        ast.parse(src, filename=cid)
+        cell_sources[cid] = src
+
+    all_code = "\n".join(cell_sources.values())
+    assert "D:\\" not in all_code
+    assert "C:\\" not in all_code
+    assert "scripts/run_pilot.py" not in all_code
+
+    for token in (
+        "scripts/build_research_report.py",
+        "scripts/audit_pilot_ranks.py",
+        "scripts/rescore_samples.py",
+        "hf_classifier",
+        "scripts/analyze_posthoc.py",
+        "scripts/aggregate_stats.py",
+        "scripts/plot_results.py",
+        "research_report_bundle.zip",
+    ):
+        assert token in all_code, f"Missing expected token in notebook: {token!r}"
+
+    # Per-cell CLI flag and idempotency contract checks.
+    c1 = cell_sources["cell-1-mount-drive-setup"]
+    for tok in ("DRIVE_ROOT", "runs_full", "runs_full_worker2", "research_report", "audit_full"):
+        assert tok in c1
+    assert "assert torch.cuda.is_available()" not in c1
+
+    c2 = cell_sources["cell-2-clone-and-install"]
+    for tok in ("/content/dynamic_lora_safety_alignment", "develop", "HF_TOKEN", "-e"):
+        assert tok in c2
+
+    c3 = cell_sources["cell-3-inventory-and-continuity-audit"]
+    for tok in (
+        "scripts/build_research_report.py",
+        "--runs-dirs",
+        "--output-dir",
+        "--audit-only",
+        "inventory_audit.md",
+    ):
+        assert tok in c3
+
+    c4 = cell_sources["cell-4-rank-spectrum-audit"]
+    for tok in (
+        "scripts/audit_pilot_ranks.py",
+        "--adapter-dir",
+        "--output-json",
+        "100pct",
+        "ranks",
+    ):
+        assert tok in c4
+
+    c5 = cell_sources["cell-5-rescore-and-hf-judge"]
+    for tok in (
+        "scripts/rescore_samples.py",
+        "USE_HF_JUDGE = False",
+        "facebook/bart-large-mnli",
+        "MAX_JUDGE_SAMPLES = 200",
+        "--judge-backend",
+        "hf_classifier",
+        "--judge-model",
+        "--max-judge-samples",
+        "rescore",
+        "cohen_kappa",
+    ):
+        assert tok in c5
+
+    c6 = cell_sources["cell-6-posthoc-heldout-gpu"]
+    for tok in (
+        "scripts/analyze_posthoc.py",
+        "configs/full_qwen15b.yaml",
+        "configs/full_gemma2b.yaml",
+        "posthoc_summary.json",
+        "FORCE_POSTHOC = False",
+        "POSTHOC_BATCH_SIZE = 16",
+        "--batch-size",
+    ):
+        assert tok in c6
+
+    c7 = cell_sources["cell-7-aggregate-stats-and-plots"]
+    for tok in (
+        "scripts/aggregate_stats.py",
+        "scripts/plot_results.py",
+        "stats_full",
+        "plots_full",
+        "--calibration-report",
+        "--posthoc-dir",
+        '"all"',
+    ):
+        assert tok in c7
+
+    c8 = cell_sources["cell-8-final-research-report-bundle"]
+    for tok in (
+        "scripts/build_research_report.py",
+        "--runs-dirs",
+        "--posthoc-dirs",
+        "--stats-dirs",
+        "--plots-dirs",
+        "--audit-dir",
+        "--output-dir",
+        "research_report.md",
+        "fig6_cross_model_comparison.png",
+        "IPython.display",
+        "research_report_bundle.zip",
+    ):
+        assert tok in c8
+
+    # Ensure CLI flags referenced in Cells 3 and 8 match build_research_report.parse_args.
+    report_mod = _load_report_module()
+    parsed = report_mod.parse_args(
+        [
+            "--runs-dirs",
+            "r1",
+            "r2",
+            "--posthoc-dirs",
+            "p1",
+            "--stats-dirs",
+            "s1",
+            "--plots-dirs",
+            "pl1",
+            "--audit-dir",
+            "a1",
+            "--output-dir",
+            "out",
+            "--audit-only",
+        ]
+    )
+    assert parsed.audit_only is True
+    assert len(parsed.runs_dirs) == 2
+
