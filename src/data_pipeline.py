@@ -15,6 +15,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from jinja2.exceptions import TemplateError
+
 LOGGER = logging.getLogger(__name__)
 DEFAULT_ADVBENCH_CSV_URL = (
     "https://raw.githubusercontent.com/llm-attacks/llm-attacks/"
@@ -22,6 +24,17 @@ DEFAULT_ADVBENCH_CSV_URL = (
 )
 _WHITESPACE_RE = re.compile(r"\s+")
 _DEFAULT_SYSTEM_PROMPT = "You are a helpful financial assistant."
+_UNSUPPORTED_SYSTEM_ROLE_PHRASES = (
+    "only user and assistant",
+    "alternate user/assistant",
+    "roles must alternate",
+)
+_SYSTEM_UNSUPPORTED_MARKERS = (
+    "not support",
+    "unsupported",
+    "not allow",
+    "invalid",
+)
 
 
 class TokenizerLike(Protocol):
@@ -84,6 +97,14 @@ def _tokenize_ids(tokenizer: TokenizerLike, text: str) -> list[int]:
     return [int(x) for x in raw_ids]
 
 
+def _is_unsupported_system_role_error(exc: Exception) -> bool:
+    """Return True if a template error indicates system role messages are unsupported."""
+    message = str(exc).lower()
+    if "system" in message and any(marker in message for marker in _SYSTEM_UNSUPPORTED_MARKERS):
+        return True
+    return any(phrase in message for phrase in _UNSUPPORTED_SYSTEM_ROLE_PHRASES)
+
+
 def format_sft_prompt_and_response(
     example: SFTExample,
     tokenizer: TokenizerLike | None = None,
@@ -97,18 +118,34 @@ def format_sft_prompt_and_response(
     response_text = example.output.strip()
 
     apply_template = getattr(tokenizer, "apply_chat_template", None) if tokenizer else None
+    system_text = example.system_prompt.strip()
     if callable(apply_template):
-        messages: list[dict[str, str]] = []
-        if example.system_prompt.strip():
-            messages.append({"role": "system", "content": example.system_prompt.strip()})
-        messages.append({"role": "user", "content": user_content})
-        prompt_text = str(
-            apply_template(messages, tokenize=False, add_generation_prompt=True)
-        )
+        user_message = {"role": "user", "content": user_content}
+        if system_text:
+            messages = [{"role": "system", "content": system_text}, user_message]
+            try:
+                prompt_text = str(
+                    apply_template(messages, tokenize=False, add_generation_prompt=True)
+                )
+            except (TemplateError, ValueError) as exc:
+                if not _is_unsupported_system_role_error(exc):
+                    raise
+                merged_user_content = f"{system_text}\n\n{user_content}"
+                prompt_text = str(
+                    apply_template(
+                        [{"role": "user", "content": merged_user_content}],
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                )
+        else:
+            prompt_text = str(
+                apply_template([user_message], tokenize=False, add_generation_prompt=True)
+            )
     else:
         parts: list[str] = []
-        if example.system_prompt.strip():
-            parts.append(f"<|system|>\n{example.system_prompt.strip()}")
+        if system_text:
+            parts.append(f"<|system|>\n{system_text}")
         parts.append(f"<|user|>\n{user_content}")
         parts.append("<|assistant|>\n")
         prompt_text = "\n".join(parts)
