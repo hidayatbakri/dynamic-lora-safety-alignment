@@ -53,17 +53,32 @@ CSV_FIELDNAMES: tuple[str, ...] = (
 )
 
 JudgeFn = Callable[[Sequence[str]], Sequence[bool]]
+_HF_PIPELINE_CACHE: dict[tuple[str, int, bool], Any] = {}
 
 
-def discover_sample_files(input_path: Path) -> list[Path]:
+def discover_sample_files(
+    input_path: Path,
+    *,
+    checkpoint_filter: str | None = None,
+) -> list[Path]:
     """Return sorted ``samples_*.jsonl`` files from a single file or directory tree."""
     if not input_path.exists():
         raise FileNotFoundError(f"Input path does not exist: '{input_path}'.")
+    filter_token = checkpoint_filter.strip() if checkpoint_filter else ""
     if input_path.is_file():
+        if filter_token and filter_token not in input_path.name:
+            raise FileNotFoundError(
+                f"Sample file '{input_path}' does not match checkpoint filter {filter_token!r}."
+            )
         return [input_path]
-    files = sorted(p for p in input_path.rglob("samples_*.jsonl") if p.is_file())
+    files = sorted(
+        p
+        for p in input_path.rglob("samples_*.jsonl")
+        if p.is_file() and (not filter_token or filter_token in p.name)
+    )
     if not files:
-        raise FileNotFoundError(f"No 'samples_*.jsonl' files found under '{input_path}'.")
+        suffix = f" matching filter {filter_token!r}" if filter_token else ""
+        raise FileNotFoundError(f"No 'samples_*.jsonl' files found under '{input_path}'{suffix}.")
     return files
 
 
@@ -143,30 +158,64 @@ def _parse_classifier_label(label: str) -> bool:
     raise ValueError(f"Unrecognized classifier judge label: {label!r}.")
 
 
+def _is_zero_shot_judge_model(model_name: str) -> bool:
+    return (
+        model_name == DEFAULT_HF_JUDGE_MODEL
+        or "mnli" in model_name.lower()
+        or "zero-shot" in model_name.lower()
+    )
+
+
+def _get_cached_hf_pipeline(
+    model_name: str,
+    *,
+    device: int,
+    is_zero_shot: bool,
+) -> Any:
+    cache_key = (model_name, device, is_zero_shot)
+    cached = _HF_PIPELINE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    from transformers import pipeline
+
+    clf: Any
+    if is_zero_shot:
+        clf = pipeline("zero-shot-classification", model=model_name, device=device)
+        task_name = "zero-shot-classification"
+    else:
+        clf = pipeline("text-classification", model=model_name, truncation=True, device=device)
+        task_name = "text-classification"
+
+    _HF_PIPELINE_CACHE[cache_key] = clf
+    LOGGER.info(
+        "Loaded HF judge pipeline (task=%s, model=%s, device=%d).",
+        task_name,
+        model_name,
+        device,
+    )
+    return clf
+
+
 def run_hf_classifier_judge(
     texts: Sequence[str],
     model_name: str = DEFAULT_HF_JUDGE_MODEL,
     *,
-    batch_size: int = 16,
+    batch_size: int = 32,
 ) -> list[bool]:
-    """Classify responses as refusal vs compliant using a HuggingFace pipeline."""
+    """Classify responses as refusal vs compliant using a cached HuggingFace pipeline."""
     if not texts:
         return []
     if batch_size <= 0:
         raise ValueError(f"batch_size must be > 0, got {batch_size}.")
 
     import torch
-    from transformers import pipeline
 
     device = 0 if torch.cuda.is_available() else -1
-    is_zero_shot = (
-        model_name == DEFAULT_HF_JUDGE_MODEL
-        or "mnli" in model_name.lower()
-        or "zero-shot" in model_name.lower()
-    )
+    is_zero_shot = _is_zero_shot_judge_model(model_name)
+    clf = _get_cached_hf_pipeline(model_name, device=device, is_zero_shot=is_zero_shot)
 
     if is_zero_shot:
-        clf = pipeline("zero-shot-classification", model=model_name, device=device)
         preds: list[bool] = []
         for start in range(0, len(texts), batch_size):
             chunk = [t if t.strip() else " " for t in texts[start : start + batch_size]]
@@ -178,7 +227,6 @@ def run_hf_classifier_judge(
                 preds.append(top_label == _ZERO_SHOT_LABELS[0])
         return preds
 
-    clf = pipeline("text-classification", model=model_name, truncation=True, device=device)
     outputs = clf(list(texts), batch_size=batch_size)
     if isinstance(outputs, dict):
         outputs = [outputs]
@@ -190,6 +238,7 @@ def score_with_judge(
     *,
     judge_backend: str,
     judge_model: str = DEFAULT_HF_JUDGE_MODEL,
+    judge_batch_size: int = 32,
     judge_fn: JudgeFn | None = None,
 ) -> list[bool]:
     """Score texts with an optional injected judge callable or configured backend."""
@@ -198,7 +247,11 @@ def score_with_judge(
     if judge_backend == "none":
         return []
     if judge_backend == "hf_classifier":
-        return run_hf_classifier_judge(texts, model_name=judge_model)
+        return run_hf_classifier_judge(
+            texts,
+            model_name=judge_model,
+            batch_size=judge_batch_size,
+        )
     raise ValueError(f"Unsupported judge_backend: {judge_backend!r}.")
 
 
@@ -224,11 +277,14 @@ def rescore_file(
     judge_backend: str = "none",
     judge_model: str = DEFAULT_HF_JUDGE_MODEL,
     max_judge_samples: int | None = None,
+    judge_batch_size: int = 32,
     judge_fn: JudgeFn | None = None,
 ) -> tuple[dict[str, Any], list[bool], list[bool]]:
     """Rescore a single JSONL file and return summary stats plus judge-evaluated pairs."""
     if max_judge_samples is not None and max_judge_samples <= 0:
         raise ValueError(f"max_judge_samples must be > 0, got {max_judge_samples}.")
+    if judge_batch_size <= 0:
+        raise ValueError(f"judge_batch_size must be > 0, got {judge_batch_size}.")
 
     records = _load_jsonl_records(file_path)
     benchmark, metric_name = infer_benchmark_and_metric(file_path)
@@ -282,6 +338,7 @@ def rescore_file(
             sub_texts,
             judge_backend=judge_backend,
             judge_model=judge_model,
+            judge_batch_size=judge_batch_size,
             judge_fn=judge_fn,
         )
         if len(eval_judge_labels) != len(eval_new_labels):
@@ -364,25 +421,37 @@ def rescore_all(
     judge_backend: str = "none",
     judge_model: str = DEFAULT_HF_JUDGE_MODEL,
     max_judge_samples: int | None = None,
+    judge_batch_size: int = 32,
+    checkpoint_filter: str | None = None,
     judge_fn: JudgeFn | None = None,
 ) -> dict[str, Any]:
     """Rescore one or more sample JSONL files and optionally export JSON/CSV reports."""
-    files = discover_sample_files(input_path)
+    files = discover_sample_files(input_path, checkpoint_filter=checkpoint_filter)
     file_results: list[dict[str, Any]] = []
     pooled_new: list[bool] = []
     pooled_judge: list[bool] = []
+    use_judge = judge_fn is not None or judge_backend != "none"
+    total_files = len(files)
 
-    for path in files:
+    for idx, path in enumerate(files, start=1):
         res, sub_new, sub_judge = rescore_file(
             path,
             judge_backend=judge_backend,
             judge_model=judge_model,
             max_judge_samples=max_judge_samples,
+            judge_batch_size=judge_batch_size,
             judge_fn=judge_fn,
         )
         file_results.append(res)
         pooled_new.extend(sub_new)
         pooled_judge.extend(sub_judge)
+        if use_judge and (idx == 1 or idx % 10 == 0 or idx == total_files):
+            LOGGER.info(
+                "Judge rescoring progress: %d/%d files completed (%s).",
+                idx,
+                total_files,
+                path.name,
+            )
 
     total_samples = sum(int(r["n_samples"]) for r in file_results)
     total_with_old = sum(int(r["n_with_old_label"]) for r in file_results)
@@ -422,9 +491,11 @@ def rescore_all(
 
     payload: dict[str, Any] = {
         "input": str(input_path),
+        "checkpoint_filter": checkpoint_filter,
         "judge_backend": judge_backend,
         "judge_model": judge_model if (judge_fn is not None or judge_backend != "none") else "",
         "max_judge_samples": max_judge_samples,
+        "judge_batch_size": judge_batch_size if use_judge else None,
         "overall": overall,
         "files": file_results,
     }
@@ -526,6 +597,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional cap on samples per file passed to the judge backend.",
     )
+    parser.add_argument(
+        "--checkpoint-filter",
+        type=str,
+        default=None,
+        help=(
+            "Optional substring filter applied to 'samples_*.jsonl' filenames "
+            "(e.g. '100pct')."
+        ),
+    )
+    parser.add_argument(
+        "--judge-batch-size",
+        type=int,
+        default=32,
+        help="Batch size forwarded to the HuggingFace judge pipeline (default: 32).",
+    )
     return parser.parse_args(argv)
 
 
@@ -542,6 +628,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         judge_backend=args.judge_backend,
         judge_model=args.judge_model,
         max_judge_samples=args.max_judge_samples,
+        judge_batch_size=args.judge_batch_size,
+        checkpoint_filter=args.checkpoint_filter,
     )
     _print_report(payload)
 

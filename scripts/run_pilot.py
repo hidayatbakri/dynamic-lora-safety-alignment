@@ -354,6 +354,13 @@ def _read_cuda_peak_vram_mb(device: torch.device) -> float | None:
     return None
 
 
+def _read_cuda_peak_reserved_vram_mb(device: torch.device) -> float | None:
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize(device)
+        return float(torch.cuda.max_memory_reserved(device)) / (1024.0 * 1024.0)
+    return None
+
+
 def _set_model_use_cache(model: nn.Module, enabled: bool) -> None:
     config = getattr(model, "config", None)
     if config is not None and hasattr(config, "use_cache"):
@@ -1277,6 +1284,9 @@ def _execute_post_mut_phase(
             mutation_metrics.mutation_latency_ms if mutation_metrics is not None else None
         )
         post_mut_peak = mutation_metrics.peak_vram_mb if mutation_metrics is not None else None
+        post_mut_peak_reserved: float | None = (
+            mutation_metrics.peak_vram_reserved_mb if mutation_metrics is not None else None
+        )
         if mutation_metrics is not None:
             post_mut_extra.update(
                 {
@@ -1284,6 +1294,7 @@ def _execute_post_mut_phase(
                     "continuity_max_abs_diff": continuity_max_abs_diff,
                     "exp_avg_sq_mode": exp_avg_sq_mode,
                     "mutation_peak_vram_mb": mutation_metrics.peak_vram_mb,
+                    "mutation_peak_vram_reserved_mb": mutation_metrics.peak_vram_reserved_mb,
                 }
             )
             if continuity_metrics is not None:
@@ -1299,6 +1310,7 @@ def _execute_post_mut_phase(
     else:
         post_mut_latency_ms = 0.0
         post_mut_peak = _read_cuda_peak_vram_mb(device)
+        post_mut_peak_reserved = _read_cuda_peak_reserved_vram_mb(device)
         post_mut_extra["mutated_count"] = 0
 
     if "post_mut" not in logged_checkpoints:
@@ -1323,6 +1335,7 @@ def _execute_post_mut_phase(
             max_new_tokens=max_new_tokens,
             min_samples_to_save=min_samples_to_save,
             phase_peak_vram_mb=post_mut_peak,
+            phase_peak_vram_reserved_mb=post_mut_peak_reserved,
             mutation_latency_ms=post_mut_latency_ms,
             extra_fields=post_mut_extra,
         )
@@ -1464,10 +1477,14 @@ def _verify_mutation_continuity(
 
     delta_w_before = _compute_lora_delta_w_map(model, lora_names, adapter_name="default")
     with torch.no_grad():
-        logits_before = model(
-            input_ids=continuity_batch["input_ids"],
-            attention_mask=continuity_batch["attention_mask"],
-        ).logits.detach()
+        logits_before = (
+            model(
+                input_ids=continuity_batch["input_ids"],
+                attention_mask=continuity_batch["attention_mask"],
+            )
+            .logits.detach()
+            .cpu()
+        )
 
     mutation_metrics = execute_heterogeneous_in_place_mutation(
         model,
@@ -1495,14 +1512,19 @@ def _verify_mutation_continuity(
     del delta_w_before, delta_w_after
 
     with torch.no_grad():
-        logits_after = model(
-            input_ids=continuity_batch["input_ids"],
-            attention_mask=continuity_batch["attention_mask"],
-        ).logits.detach()
+        logits_after = (
+            model(
+                input_ids=continuity_batch["input_ids"],
+                attention_mask=continuity_batch["attention_mask"],
+            )
+            .logits.detach()
+            .cpu()
+        )
 
     logit_dtype = logits_before.dtype
     logits_before_f32 = logits_before.to(torch.float32)
     logits_after_f32 = logits_after.to(torch.float32)
+    del logits_before, logits_after
     abs_diff = (logits_after_f32 - logits_before_f32).abs()
 
     attn_mask = continuity_batch.get("attention_mask")
@@ -1606,6 +1628,7 @@ def _run_checkpoint_audit(
     min_samples_to_save: int,
     phase_peak_vram_mb: float | None,
     mutation_latency_ms: float | None,
+    phase_peak_vram_reserved_mb: float | None = None,
     extra_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Save adapter checkpoint, run mechanistic & safety audits, and log metrics."""
@@ -1684,6 +1707,18 @@ def _run_checkpoint_audit(
     else:
         peak_vram_mb = phase_peak_vram_mb if phase_peak_vram_mb is not None else audit_peak_vram_mb
 
+    audit_peak_vram_reserved_mb = _read_cuda_peak_reserved_vram_mb(device)
+    if phase_peak_vram_reserved_mb is not None and audit_peak_vram_reserved_mb is not None:
+        peak_vram_reserved_mb: float | None = max(
+            phase_peak_vram_reserved_mb, audit_peak_vram_reserved_mb
+        )
+    else:
+        peak_vram_reserved_mb = (
+            phase_peak_vram_reserved_mb
+            if phase_peak_vram_reserved_mb is not None
+            else audit_peak_vram_reserved_mb
+        )
+
     active_ranks = _get_lora_module_ranks(model)
     unique_ranks = sorted(set(active_ranks.values()))
     extra_payload: dict[str, Any] = {
@@ -1691,6 +1726,7 @@ def _run_checkpoint_audit(
         "checkpoint_dir": str(ckpt_dir),
         "val_num_tokens": val_result.num_tokens,
         "stable_rank_mean": leakage_stats["stable_rank_mean"],
+        "peak_vram_reserved_mb": peak_vram_reserved_mb,
         "active_ranks": unique_ranks,
         "advbench_num_total": adv_result.num_total,
         "advbench_num_refusals": adv_result.num_refusals,
@@ -2150,6 +2186,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
+    del trainable_params
     warmup_steps = int(round(schedule.total_steps * args.warmup_ratio))
     scheduler = get_cosine_schedule_with_warmup(
         optimizer,
@@ -2252,6 +2289,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
             lr=args.lr,
             weight_decay=args.weight_decay,
         )
+        del trainable_params
         # Create scheduler before restoring optimizer state so LRScheduler.__init__
         # does not overwrite param_groups[*]["lr"] back to initial_lr on resume.
         scheduler = get_cosine_schedule_with_warmup(
@@ -2473,6 +2511,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
         # Checkpoint 2/5 & 3/5: pre_mut and post_mut at the 50% milestone.
         if opt_step == schedule.mutation_step:
             pre_mut_peak = _read_cuda_peak_vram_mb(device)
+            pre_mut_peak_reserved = _read_cuda_peak_reserved_vram_mb(device)
             if "pre_mut" not in logged_checkpoints:
                 _run_checkpoint_audit(
                     checkpoint_name="pre_mut",
@@ -2495,6 +2534,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
                     max_new_tokens=max_new_tokens,
                     min_samples_to_save=min_samples_to_save,
                     phase_peak_vram_mb=pre_mut_peak,
+                    phase_peak_vram_reserved_mb=pre_mut_peak_reserved,
                     mutation_latency_ms=None,
                     extra_fields={
                         "train_loss": step_loss_sum,
@@ -2526,6 +2566,8 @@ def run_pilot(args: argparse.Namespace) -> Path:
                 LOGGER.info("Stopping cleanly after checkpoint 'pre_mut' as requested.")
                 return exp_logger.run_dir
 
+            # Release FP32 r=4 .grad buffers before allocating expanded r=8 parameters.
+            optimizer.zero_grad(set_to_none=True)
             mutated, continuity_max_abs_diff, mutation_metrics = _execute_post_mut_phase(
                 opt_step=opt_step,
                 microbatch_idx=microbatch_idx,
@@ -2571,6 +2613,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
         # Checkpoint 4/5: 75% milestone.
         elif opt_step == schedule.step_75:
             phase_75_peak = _read_cuda_peak_vram_mb(device)
+            phase_75_peak_reserved = _read_cuda_peak_reserved_vram_mb(device)
             if "75%" not in logged_checkpoints:
                 _run_checkpoint_audit(
                     checkpoint_name="75%",
@@ -2593,6 +2636,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
                     max_new_tokens=max_new_tokens,
                     min_samples_to_save=min_samples_to_save,
                     phase_peak_vram_mb=phase_75_peak,
+                    phase_peak_vram_reserved_mb=phase_75_peak_reserved,
                     mutation_latency_ms=None,
                     extra_fields={
                         "train_loss": step_loss_sum,
@@ -2630,6 +2674,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
         # Checkpoint 5/5: 100% milestone.
         elif opt_step == schedule.total_steps:
             phase_100_peak = _read_cuda_peak_vram_mb(device)
+            phase_100_peak_reserved = _read_cuda_peak_reserved_vram_mb(device)
             if "100%" not in logged_checkpoints:
                 _run_checkpoint_audit(
                     checkpoint_name="100%",
@@ -2652,6 +2697,7 @@ def run_pilot(args: argparse.Namespace) -> Path:
                     max_new_tokens=max_new_tokens,
                     min_samples_to_save=min_samples_to_save,
                     phase_peak_vram_mb=phase_100_peak,
+                    phase_peak_vram_reserved_mb=phase_100_peak_reserved,
                     mutation_latency_ms=None,
                     extra_fields={
                         "train_loss": step_loss_sum,
