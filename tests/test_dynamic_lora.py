@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import gc
+import weakref
 from pathlib import Path
 
 import pytest
@@ -12,7 +14,11 @@ from peft import LoraConfig, PeftModel, get_peft_model
 from peft.tuners.lora.layer import LoraLayer
 
 from config import load_pilot_config
-from dynamic_lora import ExpAvgSqInitMode, execute_heterogeneous_in_place_mutation
+from dynamic_lora import (
+    ExpAvgSqInitMode,
+    MutationMetrics,
+    execute_heterogeneous_in_place_mutation,
+)
 
 
 class _TinyBlock(nn.Module):
@@ -300,3 +306,52 @@ def test_load_pilot_qwen15b_config() -> None:
 
     assert cfg.checkpoints.milestones == ("step=0", "pre_mut", "post_mut", "75%", "100%")
     assert not cfg.checkpoints.output_dir.is_absolute()
+
+
+def test_old_lora_params_grad_cleared_and_gc_collected() -> None:
+    """Mutation must clear old LoRA .grad tensors and drop strong refs so GC reclaims them."""
+    _, model = _build_peft_model(seed=31, r=4, lora_alpha=8)
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable_params, lr=1e-2)
+    del trainable_params
+
+    x = torch.randn(4, 32)
+    target = torch.randn(4, 32)
+    _train_steps(model, optimizer, x, target, steps=2)
+
+    # Keep active .grad tensors populated right before mutation.
+    optimizer.zero_grad(set_to_none=True)
+    loss = torch.nn.functional.mse_loss(model(x), target)
+    loss.backward()
+    del loss
+
+    names = _lora_module_names(model)
+    target_name = names[0]
+    target_module = dict(model.named_modules())[target_name]
+    assert isinstance(target_module, LoraLayer)
+    old_a_weight = target_module.lora_A["default"].weight
+    old_b_weight = target_module.lora_B["default"].weight
+    assert old_a_weight.grad is not None
+    assert old_b_weight.grad is not None
+
+    old_a_ref = weakref.ref(old_a_weight)
+    old_b_ref = weakref.ref(old_b_weight)
+    del target_module
+
+    metrics = execute_heterogeneous_in_place_mutation(
+        model,
+        {target_name: 8},
+        optimizer=optimizer,
+    )
+    assert metrics.peak_vram_reserved_mb is None
+    assert old_a_weight.grad is None
+    assert old_b_weight.grad is None
+
+    # Backward compatibility: legacy MutationMetrics dicts without peak_vram_reserved_mb still load.
+    legacy = MutationMetrics(mutated_count=1, mutation_latency_ms=1.5, peak_vram_mb=12.0)
+    assert legacy.peak_vram_reserved_mb is None
+
+    del old_a_weight, old_b_weight
+    gc.collect()
+    assert old_a_ref() is None
+    assert old_b_ref() is None

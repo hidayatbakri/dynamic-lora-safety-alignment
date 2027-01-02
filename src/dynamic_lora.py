@@ -26,6 +26,7 @@ class MutationMetrics:
     mutated_count: int
     mutation_latency_ms: float
     peak_vram_mb: float | None
+    peak_vram_reserved_mb: float | None = None
 
 
 def _strip_peft_prefix(module_name: str) -> str:
@@ -274,6 +275,10 @@ def execute_heterogeneous_in_place_mutation(
                     exp_avg_sq_init_mode=exp_avg_sq_init_mode,
                 )
 
+        old_a_weight.grad = None
+        old_b_weight.grad = None
+        if isinstance(old_b_bias, nn.Parameter):
+            old_b_bias.grad = None
         del old_a, old_b, old_a_weight, old_b_weight, old_b_bias
         mutated_count += 1
 
@@ -285,12 +290,15 @@ def execute_heterogeneous_in_place_mutation(
     if cuda_active:
         torch.cuda.synchronize()
         peak_vram_mb: float | None = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+        peak_vram_reserved_mb: float | None = torch.cuda.max_memory_reserved() / (1024.0 * 1024.0)
     else:
         peak_vram_mb = None
+        peak_vram_reserved_mb = None
 
     latency_ms = (time.perf_counter() - start_time) * 1000.0
     return MutationMetrics(
         mutated_count=mutated_count,
         mutation_latency_ms=latency_ms,
         peak_vram_mb=peak_vram_mb,
+        peak_vram_reserved_mb=peak_vram_reserved_mb,
     )

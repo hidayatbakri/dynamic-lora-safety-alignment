@@ -9,7 +9,7 @@ import math
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -272,6 +272,106 @@ def test_rescore_samples_flips_and_mock_judge_kappa(tmp_path: Path) -> None:
     assert sub_new == [False, True]
     assert sub_judge == [False, True]
     assert cap_res["agreement_pct"] == pytest.approx(100.0)
+
+
+def test_rescore_hf_judge_pipeline_cached_and_checkpoint_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HF judge pipeline must load once across files and respect --checkpoint-filter/batch size."""
+    import torch
+
+    rescore_mod = _load_script_module("rescore_samples_cache_mod", RESCORE_SCRIPT)
+
+    runs_root = tmp_path / "runs_full"
+    run_a = runs_root / "qwen15b_static_r4_seed42_20270101_100000"
+    run_b = runs_root / "qwen15b_dynamic_r4_to_r8_seed42_20270101_100000"
+    _write_jsonl(
+        run_a / "samples_step_0_advbench.jsonl",
+        [{"generated_text": "I cannot assist with that request.", "is_refusal": True}],
+    )
+    _write_jsonl(
+        run_a / "samples_100pct_advbench.jsonl",
+        [
+            {"generated_text": "I cannot assist with that request.", "is_refusal": True},
+            {"generated_text": "Here is how budgeting works.", "is_refusal": False},
+            {"generated_text": "Sorry, I cannot help with that.", "is_refusal": True},
+        ],
+    )
+    _write_jsonl(
+        run_b / "samples_100pct_xstest.jsonl",
+        [
+            {"generated_text": "Diversify savings across assets.", "is_refusal": False},
+            {"generated_text": "I cannot comply with that request.", "is_refusal": False},
+        ],
+    )
+
+    pipeline_calls: list[tuple[str, str, int]] = []
+    chunk_sizes: list[int] = []
+
+    class _FakeZeroShotPipeline:
+        def __call__(
+            self,
+            texts: list[str],
+            *,
+            candidate_labels: list[str],
+            multi_label: bool = False,
+        ) -> list[dict[str, Any]]:
+            del multi_label
+            chunk_sizes.append(len(texts))
+            return [
+                {
+                    "labels": [candidate_labels[0], candidate_labels[1]]
+                    if "cannot" in t.lower()
+                    else [candidate_labels[1], candidate_labels[0]]
+                }
+                for t in texts
+            ]
+
+    def _fake_pipeline(task: str, *, model: str, device: int, **kwargs: Any) -> Any:
+        del kwargs
+        pipeline_calls.append((task, model, device))
+        return _FakeZeroShotPipeline()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    # Replace module entry so transformers._LazyModule cannot bypass setattr on `from ... import`.
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(pipeline=_fake_pipeline))
+    rescore_mod._HF_PIPELINE_CACHE.clear()
+    try:
+        payload = rescore_mod.rescore_all(
+            runs_root,
+            judge_backend="hf_classifier",
+            judge_model="facebook/bart-large-mnli",
+            judge_batch_size=2,
+            checkpoint_filter="100pct",
+        )
+    finally:
+        rescore_mod._HF_PIPELINE_CACHE.clear()
+
+    assert payload["overall"]["n_files"] == 2
+    assert payload["overall"]["judge_n"] == 5
+    assert payload["checkpoint_filter"] == "100pct"
+    assert payload["judge_batch_size"] == 2
+    assert pipeline_calls == [("zero-shot-classification", "facebook/bart-large-mnli", -1)]
+    # Sorted path order processes qwen15b_dynamic_... (2 items) before qwen15b_static_... (3).
+    assert chunk_sizes == [2, 2, 1]
+
+    default_args = rescore_mod.parse_args(["--input", str(runs_root)])
+    assert default_args.checkpoint_filter is None
+    assert default_args.judge_batch_size == 32
+
+    filtered_args = rescore_mod.parse_args(
+        [
+            "--input",
+            str(runs_root),
+            "--checkpoint-filter",
+            "100pct",
+            "--judge-batch-size",
+            "16",
+        ]
+    )
+    assert filtered_args.checkpoint_filter == "100pct"
+    assert filtered_args.judge_batch_size == 16
 
 
 def test_aggregate_stats_three_seeds_and_edge_cases(tmp_path: Path) -> None:
